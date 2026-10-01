@@ -316,6 +316,26 @@ static void fill_band_i32(int32_t *band, int rows, int stride)
                 (int32_t) ((checkasm_rand_uint32() % 16001) - 8000);
 }
 
+/* adm_decouple limits the restored signal only where the distorted (h, v)
+ * points within one degree of the reference's, which independent random bands
+ * almost never do. Make three samples in four a scaled copy of the reference,
+ * by a factor from 1/2 to 8 (one in eight up to 150, past every gain limit
+ * under test), so that rst * gain, and not rst, is the limited sample. */
+static void derive_dis_band(int16_t *dis, const int16_t *ref, int rows,
+                            int stride)
+{
+    if (!dis || !ref) return;
+    for (int i = 0; i < rows * stride; i++) {
+        const uint32_t r = checkasm_rand_uint32();
+        if ((r & 3u) == 0u) continue;
+        const int64_t eighths =
+            ((r >> 8) % 8u == 0u) ? 1200 : 4 + (int64_t) ((r >> 12) % 60u);
+        int64_t v = ((int64_t) ref[i] * eighths) / 8;
+        v = v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
+        dis[i] = (int16_t) v;
+    }
+}
+
 static void copy_band_i32(int32_t *dst, const int32_t *src, int rows,
                            int stride)
 {
@@ -452,19 +472,23 @@ static void check_adm_decouple(void)
         { 16, 16 },
         { 33, 21 }, { 65, 49 }, { 32, 20 }, { 64, 48 },
     };
+    /* Pattern 5 derives the distorted bands from the reference so that the
+     * angle test passes and the gain limit is taken. */
 #if ARCH_AARCH64
-    const int patterns = 5;
-    static const double gains[] = {
-        1.0, 1.1, 1.5, 2.0, 3.0, DEFAULT_ADM_ENHN_GAIN_LIMIT,
-    };
+    static const int pattern_ids[] = { 0, 1, 2, 3, 4, 5 };
 #else
-    const int patterns = 1;
-    static const double gains[] = { DEFAULT_ADM_ENHN_GAIN_LIMIT };
+    static const int pattern_ids[] = { 0, 5 };
 #endif
-    for (int pattern = 0; pattern < patterns; pattern++)
+    static const double gains[] = {
+        1.0, 1.1, 1.2, 1.5, 2.0, 3.0, DEFAULT_ADM_ENHN_GAIN_LIMIT,
+    };
+    div_lookup_generator();
+
+    for (size_t pi = 0; pi < sizeof(pattern_ids) / sizeof(*pattern_ids); pi++)
     for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes);
          i++)
     {
+        const int pattern = pattern_ids[pi];
         const int w = sizes[i].w, h = sizes[i].h;
 
         AdmBuffer buf_c, buf_a;
@@ -490,7 +514,14 @@ static void check_adm_decouple(void)
         fill_band(buf_c.dis_dwt2.band_v, h_half, stride);
         fill_band(buf_c.dis_dwt2.band_d, h_half, stride);
 
-        if (pattern) {
+        if (pattern == 5) {
+            derive_dis_band(buf_c.dis_dwt2.band_h, buf_c.ref_dwt2.band_h,
+                            h_half, stride);
+            derive_dis_band(buf_c.dis_dwt2.band_v, buf_c.ref_dwt2.band_v,
+                            h_half, stride);
+            derive_dis_band(buf_c.dis_dwt2.band_d, buf_c.ref_dwt2.band_d,
+                            h_half, stride);
+        } else if (pattern) {
             static const int16_t values[] = {
                 0, 1, -1, 2, -2, 32767, -32768, 16384, -16384, 4095, -4095
             };
