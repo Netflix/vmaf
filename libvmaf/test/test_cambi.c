@@ -744,6 +744,39 @@ static char *test_get_vlt_luma()
     return NULL;
 }
 
+static char *test_validate_image_hbd()
+{
+    VmafPicture pic;
+    int err = vmaf_picture_alloc(&pic, VMAF_PIX_FMT_YUV420P, 10, 67, 5);
+    mu_assert("test_validate_image_hbd alloc error", !err);
+    uint16_t *data = pic.data[0];
+    ptrdiff_t stride = pic.stride[0] >> 1;
+    for (unsigned i = 0; i < pic.h[0]; i++)
+        for (unsigned j = 0; j < pic.w[0]; j++)
+            data[i * stride + j] = (uint16_t)((i * 131 + j * 17) % 1024);
+    mu_assert("validate_image_hbd accepts valid 10-bit", validate_image(&pic) == 0);
+
+    data[2 * stride + 66] = 1023;
+    mu_assert("validate_image_hbd accepts max value", validate_image(&pic) == 0);
+
+    data[4 * stride + 66] = 1024;
+    mu_assert("validate_image_hbd rejects value > max (last pixel)", validate_image(&pic) == -EINVAL);
+    data[4 * stride + 66] = 5;
+    data[0] = 1024;
+    mu_assert("validate_image_hbd rejects value > max (first pixel)", validate_image(&pic) == -EINVAL);
+    data[0] = 0;
+    data[3 * stride + 31] = 0xFFFF;
+    mu_assert("validate_image_hbd rejects 0xFFFF", validate_image(&pic) == -EINVAL);
+    vmaf_picture_unref(&pic);
+
+    err = vmaf_picture_alloc(&pic, VMAF_PIX_FMT_YUV420P, 16, 16, 2);
+    mu_assert("test_validate_image_hbd alloc error 16-bit", !err);
+    ((uint16_t *)pic.data[0])[0] = 0xFFFF;
+    mu_assert("validate_image_hbd accepts any value at 16-bit", validate_image(&pic) == 0);
+    vmaf_picture_unref(&pic);
+    return NULL;
+}
+
 char *run_tests()
 {
     /* Preprocessing functions */
@@ -763,6 +796,7 @@ char *run_tests()
 
     mu_run_test(test_spatial_pooling);
     mu_run_test(test_quick_select);
+    mu_run_test(test_validate_image_hbd);
     mu_run_test(test_average_topk_elements);
 
     mu_run_test(test_get_pixels_in_window);
