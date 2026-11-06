@@ -840,15 +840,18 @@ static int validate_image_hbd(const VmafPicture *pic) {
     uint16_t *data = (uint16_t *)pic->data[channel];
     size_t stride = pic->stride[channel] / 2;
     for (unsigned i = 0; i < pic->h[channel]; i++) {
+        const uint16_t *row = data + i * stride;
+        uint16_t row_max = 0;
         for (unsigned j = 0; j < pic->w[channel]; j++) {
-            if (data[i * stride + j] > max_val) {
-                vmaf_log(
-                    VMAF_LOG_LEVEL_ERROR,
-                    "Invalid input. The input contains values greater than %d, which exceeds the maximum value for a %d-bit depth format.",
-                    max_val, bpc
-                );
-                return -EINVAL;
-            }
+            row_max = row[j] > row_max ? row[j] : row_max;
+        }
+        if (row_max > max_val) {
+            vmaf_log(
+                VMAF_LOG_LEVEL_ERROR,
+                "Invalid input. The input contains values greater than %d, which exceeds the maximum value for a %d-bit depth format.",
+                max_val, bpc
+            );
+            return -EINVAL;
         }
     }
     return 0;
