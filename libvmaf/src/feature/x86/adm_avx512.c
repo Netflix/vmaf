@@ -1159,6 +1159,17 @@ static inline int64_t extract_epi64(__m256i a, const int index)
 }
 #endif
 
+static inline __mmask8 adm_angle_mask8(__m512i dp, __m512i om, __m512i tm, __m512d cos_d)
+{
+    const __m512d k = _mm512_set1_pd(1.0 / 4096.0);
+    __m512d fdp = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_cvtepi64_ps(dp)), k);
+    __m512d fom = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_cvtepi64_ps(om)), k);
+    __m512d ftm = _mm512_mul_pd(_mm512_cvtps_pd(_mm512_cvtepi64_ps(tm)), k);
+    __m512d rhs = _mm512_mul_pd(_mm512_mul_pd(cos_d, fom), ftm);
+    return _mm512_cmp_pd_mask(fdp, _mm512_setzero_pd(), _CMP_GE_OQ) &
+           _mm512_cmp_pd_mask(_mm512_mul_pd(fdp, fdp), rhs, _CMP_GE_OQ);
+}
+
 void adm_decouple_s123_avx512(AdmBuffer *buf, int w, int h, int stride,
                               double adm_enhn_gain_limit, int32_t* adm_div_lookup)
 {
@@ -1241,27 +1252,9 @@ void adm_decouple_s123_avx512(AdmBuffer *buf, int w, int h, int stride,
             __m512i t_mag_sq_hi_epi64 = _mm512_add_epi64(_mm512_mul_epi32(th_hi_epi64, th_hi_epi64),
                                                       _mm512_mul_epi32(tv_hi_epi64, tv_hi_epi64));
 
-            // angle_flag as int64
-            int64_t angle_flag[16];
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_lo_epi64, 0), 0), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_lo_epi64, 0), 0), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_lo_epi64, 0), 0), angle_flag[0]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_lo_epi64, 0), 1), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_lo_epi64, 0), 1), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_lo_epi64, 0), 1), angle_flag[1]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_lo_epi64, 0), 2), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_lo_epi64, 0), 2), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_lo_epi64, 0), 2), angle_flag[2]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_lo_epi64, 0), 3), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_lo_epi64, 0), 3), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_lo_epi64, 0), 3), angle_flag[3]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_lo_epi64, 1), 0), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_lo_epi64, 1), 0), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_lo_epi64, 1), 0), angle_flag[4]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_lo_epi64, 1), 1), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_lo_epi64, 1), 1), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_lo_epi64, 1), 1), angle_flag[5]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_lo_epi64, 1), 2), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_lo_epi64, 1), 2), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_lo_epi64, 1), 2), angle_flag[6]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_lo_epi64, 1), 3), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_lo_epi64, 1), 3), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_lo_epi64, 1), 3), angle_flag[7]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_hi_epi64, 0), 0), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_hi_epi64, 0), 0), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_hi_epi64, 0), 0), angle_flag[8]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_hi_epi64, 0), 1), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_hi_epi64, 0), 1), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_hi_epi64, 0), 1), angle_flag[9]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_hi_epi64, 0), 2), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_hi_epi64, 0), 2), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_hi_epi64, 0), 2), angle_flag[10]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_hi_epi64, 0), 3), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_hi_epi64, 0), 3), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_hi_epi64, 0), 3), angle_flag[11]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_hi_epi64, 1), 0), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_hi_epi64, 1), 0), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_hi_epi64, 1), 0), angle_flag[12]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_hi_epi64, 1), 1), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_hi_epi64, 1), 1), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_hi_epi64, 1), 1), angle_flag[13]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_hi_epi64, 1), 2), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_hi_epi64, 1), 2), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_hi_epi64, 1), 2), angle_flag[14]);
-            calc_angle(extract_epi64(_mm512_extracti64x4_epi64(ot_dp_hi_epi64, 1), 3), extract_epi64(_mm512_extracti64x4_epi64(o_mag_sq_hi_epi64, 1), 3), extract_epi64(_mm512_extracti64x4_epi64(t_mag_sq_hi_epi64, 1), 3), angle_flag[15]);
-
-            __m512i angle_flag_lo_epi64 = _mm512_loadu_si512((__m512i*) (&angle_flag[0]));
-            __m512i angle_flag_hi_epi64 = _mm512_loadu_si512((__m512i*) (&angle_flag[8]));
+            const __m512d cos_1deg_sq_d = _mm512_set1_pd((double)cos_1deg_sq);
+            const __mmask8 angle_lo_m = adm_angle_mask8(ot_dp_lo_epi64, o_mag_sq_lo_epi64, t_mag_sq_lo_epi64, cos_1deg_sq_d);
+            const __mmask8 angle_hi_m = adm_angle_mask8(ot_dp_hi_epi64, o_mag_sq_hi_epi64, t_mag_sq_hi_epi64, cos_1deg_sq_d);
 
             __m512i abs_oh_epi32 = _mm512_abs_epi32(oh_epi32);
             __m512i abs_ov_epi32 = _mm512_abs_epi32(ov_epi32);
@@ -1415,10 +1408,10 @@ void adm_decouple_s123_avx512(AdmBuffer *buf, int w, int h, int stride,
             __m512d rst_h_lo_d = _mm512_cvtps_pd(_mm512_extractf32x8_ps(rst_h_f, 0));
             __m512d rst_h_hi_d = _mm512_cvtps_pd(_mm512_extractf32x8_ps(rst_h_f, 1));
 
-            __mmask8 mask_gt_h_lo = _mm512_cmp_epi64_mask(angle_flag_lo_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_h_lo_d, const_0_pd, _CMP_GT_OS);
-            __mmask8 mask_gt_h_hi = _mm512_cmp_epi64_mask(angle_flag_hi_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_h_hi_d, const_0_pd, _CMP_GT_OS);
-            __mmask8 mask_lt_h_lo = _mm512_cmp_epi64_mask(angle_flag_lo_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_h_lo_d, const_0_pd, _CMP_LT_OS);
-            __mmask8 mask_lt_h_hi = _mm512_cmp_epi64_mask(angle_flag_hi_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_h_hi_d, const_0_pd, _CMP_LT_OS);
+            __mmask8 mask_gt_h_lo = angle_lo_m & _mm512_cmp_pd_mask(rst_h_lo_d, const_0_pd, _CMP_GT_OS);
+            __mmask8 mask_gt_h_hi = angle_hi_m & _mm512_cmp_pd_mask(rst_h_hi_d, const_0_pd, _CMP_GT_OS);
+            __mmask8 mask_lt_h_lo = angle_lo_m & _mm512_cmp_pd_mask(rst_h_lo_d, const_0_pd, _CMP_LT_OS);
+            __mmask8 mask_lt_h_hi = angle_hi_m & _mm512_cmp_pd_mask(rst_h_hi_d, const_0_pd, _CMP_LT_OS);
 
             rst_h_lo_epi64 = _mm512_mask_blend_epi64(mask_gt_h_lo, rst_h_lo_epi64, rst_h_min_lo_epi64);
             rst_h_hi_epi64 = _mm512_mask_blend_epi64(mask_gt_h_hi, rst_h_hi_epi64, rst_h_min_hi_epi64);
@@ -1441,10 +1434,10 @@ void adm_decouple_s123_avx512(AdmBuffer *buf, int w, int h, int stride,
             __m512d rst_v_lo_d = _mm512_cvtps_pd(_mm512_extractf32x8_ps(rst_v_f, 0));
             __m512d rst_v_hi_d = _mm512_cvtps_pd(_mm512_extractf32x8_ps(rst_v_f, 1));
 
-            __mmask8 mask_gt_v_lo = _mm512_cmp_epi64_mask(angle_flag_lo_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_v_lo_d, const_0_pd, _CMP_GT_OS);
-            __mmask8 mask_gt_v_hi = _mm512_cmp_epi64_mask(angle_flag_hi_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_v_hi_d, const_0_pd, _CMP_GT_OS);
-            __mmask8 mask_lt_v_lo = _mm512_cmp_epi64_mask(angle_flag_lo_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_v_lo_d, const_0_pd, _CMP_LT_OS);
-            __mmask8 mask_lt_v_hi = _mm512_cmp_epi64_mask(angle_flag_hi_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_v_hi_d, const_0_pd, _CMP_LT_OS);
+            __mmask8 mask_gt_v_lo = angle_lo_m & _mm512_cmp_pd_mask(rst_v_lo_d, const_0_pd, _CMP_GT_OS);
+            __mmask8 mask_gt_v_hi = angle_hi_m & _mm512_cmp_pd_mask(rst_v_hi_d, const_0_pd, _CMP_GT_OS);
+            __mmask8 mask_lt_v_lo = angle_lo_m & _mm512_cmp_pd_mask(rst_v_lo_d, const_0_pd, _CMP_LT_OS);
+            __mmask8 mask_lt_v_hi = angle_hi_m & _mm512_cmp_pd_mask(rst_v_hi_d, const_0_pd, _CMP_LT_OS);
 
             rst_v_lo_epi64 = _mm512_mask_blend_epi64(mask_gt_v_lo, rst_v_lo_epi64, rst_v_min_lo_epi64);
             rst_v_hi_epi64 = _mm512_mask_blend_epi64(mask_gt_v_hi, rst_v_hi_epi64, rst_v_min_hi_epi64);
@@ -1467,10 +1460,10 @@ void adm_decouple_s123_avx512(AdmBuffer *buf, int w, int h, int stride,
             __m512d rst_d_lo_d = _mm512_cvtps_pd(_mm512_extractf32x8_ps(rst_d_f, 0));
             __m512d rst_d_hi_d = _mm512_cvtps_pd(_mm512_extractf32x8_ps(rst_d_f, 1));
 
-            __mmask8 mask_gt_d_lo = _mm512_cmp_epi64_mask(angle_flag_lo_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_d_lo_d, const_0_pd, _CMP_GT_OS);
-            __mmask8 mask_gt_d_hi = _mm512_cmp_epi64_mask(angle_flag_hi_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_d_hi_d, const_0_pd, _CMP_GT_OS);
-            __mmask8 mask_lt_d_lo = _mm512_cmp_epi64_mask(angle_flag_lo_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_d_lo_d, const_0_pd, _CMP_LT_OS);
-            __mmask8 mask_lt_d_hi = _mm512_cmp_epi64_mask(angle_flag_hi_epi64, const_0_epi64, _MM_CMPINT_NE) & _mm512_cmp_pd_mask(rst_d_hi_d, const_0_pd, _CMP_LT_OS);
+            __mmask8 mask_gt_d_lo = angle_lo_m & _mm512_cmp_pd_mask(rst_d_lo_d, const_0_pd, _CMP_GT_OS);
+            __mmask8 mask_gt_d_hi = angle_hi_m & _mm512_cmp_pd_mask(rst_d_hi_d, const_0_pd, _CMP_GT_OS);
+            __mmask8 mask_lt_d_lo = angle_lo_m & _mm512_cmp_pd_mask(rst_d_lo_d, const_0_pd, _CMP_LT_OS);
+            __mmask8 mask_lt_d_hi = angle_hi_m & _mm512_cmp_pd_mask(rst_d_hi_d, const_0_pd, _CMP_LT_OS);
 
             rst_d_lo_epi64 = _mm512_mask_blend_epi64(mask_gt_d_lo, rst_d_lo_epi64, rst_d_min_lo_epi64);
             rst_d_hi_epi64 = _mm512_mask_blend_epi64(mask_gt_d_hi, rst_d_hi_epi64, rst_d_min_hi_epi64);
