@@ -853,6 +853,7 @@ static void check_adm_dwt2_s123(void)
 
 static void check_adm_decouple_s123(void)
 {
+    div_lookup_generator();
 #if ARCH_AARCH64
     const struct adm_test_size sizes[] = {
         { 4, 4 }, { 8, 8 }, { 10, 12 }, { 12, 14 }, { 14, 16 },
@@ -885,11 +886,10 @@ static void check_adm_decouple_s123(void)
 
 #if ARCH_AARCH64
         const double gains[] = { 1.0, 1.1, 100.0 };
-        const int patterns = 5;
 #else
-        const double gains[] = { DEFAULT_ADM_ENHN_GAIN_LIMIT };
-        const int patterns = 1;
+        const double gains[] = { 1.0, DEFAULT_ADM_ENHN_GAIN_LIMIT };
 #endif
+        const int patterns = 9;
         for (int pattern = 0; pattern < patterns; pattern++) {
             int32_t *refs[] = { buf_c.i4_ref_dwt2.band_h,
                 buf_c.i4_ref_dwt2.band_v, buf_c.i4_ref_dwt2.band_d };
@@ -903,7 +903,6 @@ static void check_adm_decouple_s123(void)
                 for (int band = 0; band < 3; band++) {
                     int32_t o = (int32_t)(checkasm_rand_uint32() % 16001) - 8000;
                     int32_t d = (int32_t)(checkasm_rand_uint32() % 16001) - 8000;
-#if ARCH_AARCH64
                     if (pattern == 1) {
                         o = (int32_t)(checkasm_rand_uint32() & 0x1ffffff) - 0x1000000;
                         d = o / 3;
@@ -918,19 +917,39 @@ static void check_adm_decouple_s123(void)
                         o = values[(k + band) % (sizeof(values) / sizeof(*values))];
                         d = o / 3;
                     }
+                    if (pattern == 5) {
+                        d = o * 3;
+                    }
+                    if (pattern == 6) {
+                        if (band == 0) {
+                            o = 20000 + (k % 7);
+                            d = o * 3;
+                        } else if (band == 1) {
+                            o = 0;
+                            d = (int32_t)(3 * (20000 + (k % 7)) * tan(M_PI / 180.0)) + (k % 5) - 2;
+                        } else {
+                            d = o * 3;
+                        }
+                    }
+                    if (pattern == 7) {
+                        d = band == 2 ? o * 3 : -o * 3;
+                    }
+                    if (pattern == 8) {
+                        if (band != 2) o = 0;
+                        else d = o * 3;
+                    }
                     if (pattern == 4) {
                         const int32_t base = (1 << (25 + (k % 5))) + 1;
                         o = band == 1 ? 0 : base;
                         d = band == 1 ? (int32_t)((base / 3) * tan(M_PI / 180.0)) +
                             (k % 5) - 2 : base / 3;
                     }
-#endif
                     refs_a[band][k] = refs[band][k] = o;
                     dist_a[band][k] = dist[band][k] = d;
                 }
             }
             for (size_t g = 0; g < sizeof(gains) / sizeof(*gains); g++) {
-                if (pattern >= 2 && g) continue;
+                if (pattern >= 2 && pattern <= 4 && g) continue;
                 const double gain = gains[g];
                 if (checkasm_check_func(get_decouple_s123(checkasm_get_cpu_flags()),
                                          "adm_decouple_s123_%dx%d_gain%g_pattern%d", w, h, gain, pattern))
