@@ -100,6 +100,24 @@ void adm_dwt2_8_neon(const uint8_t *src, const adm_dwt_band_t *dst,
             NEON_ADM_STORE_ZIPPED_ACCUM_LO_HI_WITH_RIGHT_SHIFT_S16x8(accum_hi_h, shift_vp_vec, tmphi + j + 8);
         }
 
+        for (int j = w - (w % 16); j < w; ++j)
+        {
+            const int32_t u_s0 = src[ind_y[0][i] * src_stride + j];
+            const int32_t u_s1 = src[ind_y[1][i] * src_stride + j];
+            const int32_t u_s2 = src[ind_y[2][i] * src_stride + j];
+            const int32_t u_s3 = src[ind_y[3][i] * src_stride + j];
+
+            int32_t accum_vp = (int32_t)filter_lo[0] * u_s0 + (int32_t)filter_lo[1] * u_s1 +
+                               (int32_t)filter_lo[2] * u_s2 + (int32_t)filter_lo[3] * u_s3;
+            accum_vp -= (int32_t)dwt2_db2_coeffs_lo_sum * add_shift_VP;
+            tmplo[j] = (accum_vp + add_shift_VP) >> shift_VP;
+
+            accum_vp = (int32_t)filter_hi[0] * u_s0 + (int32_t)filter_hi[1] * u_s1 +
+                       (int32_t)filter_hi[2] * u_s2 + (int32_t)filter_hi[3] * u_s3;
+            accum_vp -= (int32_t)dwt2_db2_coeffs_hi_sum * add_shift_VP;
+            tmphi[j] = (accum_vp + add_shift_VP) >> shift_VP;
+        }
+
         /* Horizontal pass (lo and hi). */
         // j = 0 is a special case (entry src_ind_x[0][0] is mirrored 101 instead of -1).
         // Note that j = ((w + 1) / 2) has same mirroring yet that value is ignored/overriden so no need to implement it seperatly.
