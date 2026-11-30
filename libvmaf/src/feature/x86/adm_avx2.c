@@ -2927,6 +2927,9 @@ void adm_dwt2_16_avx2(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer 
     __m256i  accum0_lo, accum0_hi;
 
     int half_w_mod16 = ((w + 1) / 2) - ((((w + 1) / 2) - 1) % 16);
+    /* the last column reads mirrored taps, leave it to the scalar loop */
+    if (half_w_mod16 >= (w + 1) / 2)
+        half_w_mod16 = half_w_mod16 - 16 > 1 ? half_w_mod16 - 16 : 1;
 
     for (int i = 0; i < (h + 1) / 2; ++i) {
         /* Vertical pass. */

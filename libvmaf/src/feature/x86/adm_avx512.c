@@ -3359,6 +3359,9 @@ void adm_dwt2_8_avx512(const uint8_t *src, const adm_dwt_band_t *dst,
 
     int w_mod_32 = (w >> 5) << 5;
     int half_w_mod_32 = ((w + 1) / 2) - ((((w + 1) / 2) - 1) % 32);
+    /* the last column reads mirrored taps, leave it to the scalar loop */
+    if (half_w_mod_32 >= (w + 1) / 2)
+        half_w_mod_32 = half_w_mod_32 - 32 > 1 ? half_w_mod_32 - 32 : 1;
 
     for (int i = 0; i < (h + 1) / 2; ++i) {
         /* Vertical pass. */
