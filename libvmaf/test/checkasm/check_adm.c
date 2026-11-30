@@ -342,16 +342,6 @@ static const struct { int w, h; } dwt2_sizes[] = {
 #define DWT2_SWEEP_LAST_W 262
 #define DWT2_SWEEP_SIZES (DWT2_SWEEP_LAST_W - DWT2_SWEEP_FIRST_W + 1)
 
-static int dwt2_16_is_avx512(adm_dwt2_16_fn fn)
-{
-#if ARCH_X86 && HAVE_AVX512
-    return fn == adm_dwt2_16_avx512;
-#else
-    (void) fn;
-    return 0;
-#endif
-}
-
 static void dwt2_size_at(size_t i, int *w, int *h)
 {
     if (i < DWT2_BASE_SIZES) {
@@ -378,7 +368,7 @@ static void check_adm_dwt2(void)
         dwt2_src_indices_filt(buf.ind_y, buf.ind_x, w, h);
         const int dst_stride = (int) (buf.ind_size_x >> 2);
 
-        if (i < DWT2_BASE_SIZES) {
+        {
             checkasm_declare(void, const uint8_t *, const adm_dwt_band_t *,
                               AdmBuffer *, int, int, int, int);
             uint8_t *src = malloc((size_t) h * w);
@@ -408,9 +398,6 @@ static void check_adm_dwt2(void)
             free(src);
         }
 
-        adm_dwt2_16_fn dwt2_16_fn = get_dwt2_16(checkasm_get_cpu_flags());
-        if (i < DWT2_BASE_SIZES || dwt2_16_fn == adm_dwt2_16 ||
-            dwt2_16_is_avx512(dwt2_16_fn))
         {
             checkasm_declare(void, const uint8_t *, const adm_dwt_band_t *,
                               AdmBuffer *, int, int, int, int, int);
