@@ -887,7 +887,7 @@ static void check_adm_decouple_s123(void)
 #if ARCH_AARCH64
         const double gains[] = { 1.0, 1.1, 100.0 };
 #else
-        const double gains[] = { 1.0, DEFAULT_ADM_ENHN_GAIN_LIMIT };
+        const double gains[] = { 1.0, 1.1, DEFAULT_ADM_ENHN_GAIN_LIMIT };
 #endif
         const int patterns = 9;
         for (int pattern = 0; pattern < patterns; pattern++) {
