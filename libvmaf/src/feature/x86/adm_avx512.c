@@ -2983,6 +2983,28 @@ void adm_dwt2_s123_combined_avx512(const int32_t *i4_ref_scale, const int32_t *i
     }
 }
 
+static inline __mmask32 dwt2_16_avail_mask(int avail)
+{
+    if (avail >= 32) return 0xFFFFFFFFu;
+    if (avail <= 0) return 0;
+    return (__mmask32)((1u << avail) - 1);
+}
+
+static inline void dwt2_16_hp_masked_store(int16_t *dst, __mmask32 store_mask,
+                                           __m512i s0, __m512i s2,
+                                           __m512i s0_32, __m512i s2_32,
+                                           __m512i f01, __m512i f23,
+                                           int32_t add_shift_HP, int16_t shift_HP)
+{
+    __m512i lo = _mm512_add_epi32(_mm512_madd_epi16(s0, f01), _mm512_madd_epi16(s2, f23));
+    __m512i hi = _mm512_add_epi32(_mm512_madd_epi16(s0_32, f01), _mm512_madd_epi16(s2_32, f23));
+    lo = _mm512_srai_epi32(_mm512_add_epi32(lo, _mm512_set1_epi32(add_shift_HP)), shift_HP);
+    hi = _mm512_srai_epi32(_mm512_add_epi32(hi, _mm512_set1_epi32(add_shift_HP)), shift_HP);
+    __m512i out = _mm512_inserti64x4(_mm512_castsi256_si512(_mm512_cvtepi32_epi16(lo)),
+                                     _mm512_cvtepi32_epi16(hi), 1);
+    _mm512_mask_storeu_epi16(dst, store_mask, out);
+}
+
 void adm_dwt2_16_avx512(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
                         int src_stride, int dst_stride, int inp_size_bits)
 {
@@ -3011,7 +3033,9 @@ void adm_dwt2_16_avx512(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffe
     //__m512i norm_hi = _mm512_set1_epi32((int32_t)dwt2_db2_coeffs_hi_sum * add_shift_VP);
 
     //int w_mod32 = (w  - (w  % 32));
-    int half_w_mod64 = ((w + 1) / 2) - ((((w + 1) / 2) - 1) % 64);
+    const int w_half = (w + 1) / 2;
+    /* columns 1 .. w_half - 3 read contiguous taps; only the last two mirror */
+    const int j_vec_end = w_half - 2 > 1 ? w_half - 2 : 1;
 
     for (int i = 0; i < (h + 1) / 2; ++i) {
         /* Vertical pass. */
@@ -3142,7 +3166,8 @@ void adm_dwt2_16_avx512(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffe
             dst->band_d[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
         }
 
-        for (int j = 1; j < half_w_mod64; j += 32) {
+        int j = 1;
+        for (; j + 32 <= j_vec_end; j += 32) {
             int j0 = ind_x[0][j];
             int j2 = ind_x[2][j];
             int j16 = ind_x[0][j + 16];
@@ -3221,7 +3246,39 @@ void adm_dwt2_16_avx512(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffe
             _mm512_storeu_si512((__m512i*)(dst->band_d + i * dst_stride + j), accum0);
         }
 
-        for (int j = half_w_mod64; j < (w + 1) / 2; ++j) {
+        if (j < j_vec_end) {
+            const int rem = j_vec_end - j;
+            const __mmask32 store_mask = dwt2_16_avail_mask(rem);
+            const int o0 = 2 * j - 1, o2 = 2 * j + 1;
+            const int o16 = 2 * (j + 16) - 1, o18 = 2 * (j + 16) + 1;
+            const __m512i f01_lo_m = f01_lo, f23_lo_m = f23_lo;
+            const __m512i f01_hi_m = f01_hi, f23_hi_m = f23_hi;
+
+            const int16_t *const tmps[2] = { tmplo, tmphi };
+            __m512i vs0[2], vs2[2], vs0_32[2], vs2_32[2];
+            for (int t = 0; t < 2; t++) {
+                vs0[t]    = _mm512_maskz_loadu_epi16(dwt2_16_avail_mask(w - o0),  tmps[t] + o0);
+                vs2[t]    = _mm512_maskz_loadu_epi16(dwt2_16_avail_mask(w - o2),  tmps[t] + o2);
+                vs0_32[t] = _mm512_maskz_loadu_epi16(dwt2_16_avail_mask(w - o16), tmps[t] + o16);
+                vs2_32[t] = _mm512_maskz_loadu_epi16(dwt2_16_avail_mask(w - o18), tmps[t] + o18);
+            }
+
+            dwt2_16_hp_masked_store(dst->band_a + i * dst_stride + j, store_mask,
+                                    vs0[0], vs2[0], vs0_32[0], vs2_32[0],
+                                    f01_lo_m, f23_lo_m, add_shift_HP, shift_HP);
+            dwt2_16_hp_masked_store(dst->band_v + i * dst_stride + j, store_mask,
+                                    vs0[0], vs2[0], vs0_32[0], vs2_32[0],
+                                    f01_hi_m, f23_hi_m, add_shift_HP, shift_HP);
+            dwt2_16_hp_masked_store(dst->band_h + i * dst_stride + j, store_mask,
+                                    vs0[1], vs2[1], vs0_32[1], vs2_32[1],
+                                    f01_lo_m, f23_lo_m, add_shift_HP, shift_HP);
+            dwt2_16_hp_masked_store(dst->band_d + i * dst_stride + j, store_mask,
+                                    vs0[1], vs2[1], vs0_32[1], vs2_32[1],
+                                    f01_hi_m, f23_hi_m, add_shift_HP, shift_HP);
+            j = j_vec_end;
+        }
+
+        for (; j < w_half; ++j) {
             int j0 = ind_x[0][j];
             int j1 = ind_x[1][j];
             int j2 = ind_x[2][j];

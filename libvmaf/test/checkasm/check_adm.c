@@ -337,10 +337,40 @@ static const struct { int w, h; } dwt2_sizes[] = {
     { 20, 18 },
 };
 
+#define DWT2_BASE_SIZES (sizeof(dwt2_sizes) / sizeof(*dwt2_sizes))
+#define DWT2_SWEEP_FIRST_W 34
+#define DWT2_SWEEP_LAST_W 262
+#define DWT2_SWEEP_SIZES (DWT2_SWEEP_LAST_W - DWT2_SWEEP_FIRST_W + 1)
+
+static int dwt2_16_is_avx512(adm_dwt2_16_fn fn)
+{
+#if ARCH_X86 && HAVE_AVX512
+    return fn == adm_dwt2_16_avx512;
+#else
+    (void) fn;
+    return 0;
+#endif
+}
+
+static void dwt2_size_at(size_t i, int *w, int *h)
+{
+    if (i < DWT2_BASE_SIZES) {
+        *w = dwt2_sizes[i].w;
+        *h = dwt2_sizes[i].h;
+    } else if (i < DWT2_BASE_SIZES + DWT2_SWEEP_SIZES) {
+        *w = DWT2_SWEEP_FIRST_W + (int) (i - DWT2_BASE_SIZES);
+        *h = 10;
+    } else {
+        *w = 1920;
+        *h = 16;
+    }
+}
+
 static void check_adm_dwt2(void)
 {
-    for (size_t i = 0; i < sizeof(dwt2_sizes) / sizeof(*dwt2_sizes); i++) {
-        const int w = dwt2_sizes[i].w, h = dwt2_sizes[i].h;
+    for (size_t i = 0; i < DWT2_BASE_SIZES + DWT2_SWEEP_SIZES + 1; i++) {
+        int w, h;
+        dwt2_size_at(i, &w, &h);
         const int w_half = (w + 1) / 2, h_half = (h + 1) / 2;
 
         AdmBuffer buf;
@@ -348,7 +378,7 @@ static void check_adm_dwt2(void)
         dwt2_src_indices_filt(buf.ind_y, buf.ind_x, w, h);
         const int dst_stride = (int) (buf.ind_size_x >> 2);
 
-        {
+        if (i < DWT2_BASE_SIZES) {
             checkasm_declare(void, const uint8_t *, const adm_dwt_band_t *,
                               AdmBuffer *, int, int, int, int);
             uint8_t *src = malloc((size_t) h * w);
@@ -378,6 +408,9 @@ static void check_adm_dwt2(void)
             free(src);
         }
 
+        adm_dwt2_16_fn dwt2_16_fn = get_dwt2_16(checkasm_get_cpu_flags());
+        if (i < DWT2_BASE_SIZES || dwt2_16_fn == adm_dwt2_16 ||
+            dwt2_16_is_avx512(dwt2_16_fn))
         {
             checkasm_declare(void, const uint8_t *, const adm_dwt_band_t *,
                               AdmBuffer *, int, int, int, int, int);
@@ -389,10 +422,10 @@ static void check_adm_dwt2(void)
                                      "adm_dwt2_16_%dx%d", w, h))
             {
                 checkasm_call_ref((const uint8_t *) src, &buf.ref_dwt2, &buf,
-                                   w, h, w * (int) sizeof(uint16_t),
+                                   w, h, w,
                                    dst_stride, 10);
                 checkasm_call_new((const uint8_t *) src, &buf.dis_dwt2, &buf,
-                                   w, h, w * (int) sizeof(uint16_t),
+                                   w, h, w,
                                    dst_stride, 10);
 
                 check2d_band(buf.ref_dwt2.band_a, buf.dis_dwt2.band_a,
@@ -405,7 +438,7 @@ static void check_adm_dwt2(void)
                              w_half, h_half, dst_stride, "band_d");
 
                 checkasm_bench_new((const uint8_t *) src, &buf.dis_dwt2, &buf,
-                                    w, h, w * (int) sizeof(uint16_t),
+                                    w, h, w,
                                     dst_stride, 10);
             }
             free(src);
