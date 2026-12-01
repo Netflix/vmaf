@@ -459,7 +459,7 @@ static void check_adm_decouple(void)
         1.0, 1.1, 1.5, 2.0, 3.0, DEFAULT_ADM_ENHN_GAIN_LIMIT,
     };
 #else
-    static const double gains[] = { 1.0, DEFAULT_ADM_ENHN_GAIN_LIMIT };
+    static const double gains[] = { 1.0, 1.1, DEFAULT_ADM_ENHN_GAIN_LIMIT };
 #endif
     for (int pattern = 0; pattern < patterns; pattern++)
     for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes);
