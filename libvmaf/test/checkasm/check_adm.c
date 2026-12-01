@@ -445,6 +445,7 @@ static const struct adm_test_size { int w, h; } post_dwt_sizes[] = {
 
 static void check_adm_decouple(void)
 {
+    div_lookup_generator();
     static const struct { int w, h; } sizes[] = {
 #if ARCH_AARCH64
         { 4, 4 }, { 6, 6 }, { 8, 8 }, { 10, 8 }, { 12, 8 }, { 14, 8 }, { 257, 193 },
@@ -452,14 +453,13 @@ static void check_adm_decouple(void)
         { 16, 16 },
         { 33, 21 }, { 65, 49 }, { 32, 20 }, { 64, 48 },
     };
-#if ARCH_AARCH64
     const int patterns = 5;
+#if ARCH_AARCH64
     static const double gains[] = {
         1.0, 1.1, 1.5, 2.0, 3.0, DEFAULT_ADM_ENHN_GAIN_LIMIT,
     };
 #else
-    const int patterns = 1;
-    static const double gains[] = { DEFAULT_ADM_ENHN_GAIN_LIMIT };
+    static const double gains[] = { 1.0, DEFAULT_ADM_ENHN_GAIN_LIMIT };
 #endif
     for (int pattern = 0; pattern < patterns; pattern++)
     for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes);
