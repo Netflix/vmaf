@@ -206,77 +206,31 @@ static inline int64_t mm_hadd_epi64(__m128i v)
 	} \
 }
 
-#define ADM_CM_THRESH_S_I_J_avx256(angles,flt_angles,src_stride,accum,w,h,i,j,sum) \
+// i = 1,..,h-2, j = 1,..,w-2: indices y: i-1,i,i+1, x: j-1,j,j+1
+#define I4_ADM_CM_THRESH_S_I_J(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
 { \
-    __m256i perm1 = _mm256_set_epi32(0, 7, 6, 5, 4, 3, 2, 1); \
-    __m256i perm2 = _mm256_set_epi32(1, 0, 7, 6, 5, 4, 3, 2); \
-    __m256i const_2048_32b = _mm256_set1_epi32(2048); \
-    int16_t *src_ptr0 = angles[0]; \
-    int16_t *flt_ptr0 = flt_angles[0]; \
-    int16_t *src_ptr1 = angles[1]; \
-    int16_t *flt_ptr1 = flt_angles[1]; \
-    int16_t *src_ptr2 = angles[2]; \
-    int16_t *flt_ptr2 = flt_angles[2]; \
-    src_ptr0 += (src_stride * (i - 1)); \
-    flt_ptr0 += (src_stride * (i - 1)); \
-    src_ptr1 += (src_stride * (i - 1)); \
-    flt_ptr1 += (src_stride * (i - 1)); \
-    src_ptr2 += (src_stride * (i - 1)); \
-    flt_ptr2 += (src_stride * (i - 1)); \
-    __m256i flt00 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(flt_ptr0 + j - 1))); \
-    __m256i flt10 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(flt_ptr1 + j - 1))); \
-    __m256i flt20 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(flt_ptr2 + j - 1))); \
-    src_ptr0 += src_stride; \
-    flt_ptr0 += src_stride; \
-    src_ptr1 += src_stride; \
-    flt_ptr1 += src_stride; \
-    src_ptr2 += src_stride; \
-    flt_ptr2 += src_stride; \
-    __m256i src01 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(src_ptr0 + j - 1))); \
-    __m256i src11 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(src_ptr1 + j - 1))); \
-    __m256i src21 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(src_ptr2 + j - 1))); \
-    __m256i flt01 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(flt_ptr0 + j - 1))); \
-    __m256i flt11 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(flt_ptr1 + j - 1))); \
-    __m256i flt21 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(flt_ptr2 + j - 1))); \
-    __m256i one_by_15 = _mm256_set1_epi32(ONE_BY_15); \
-    src01 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_abs_epi32(src01), one_by_15), const_2048_32b), 12); \
-    src11 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_abs_epi32(src11), one_by_15), const_2048_32b), 12); \
-    src21 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_abs_epi32(src21), one_by_15), const_2048_32b), 12); \
-    src01 = _mm256_sub_epi32(src01, flt01); \
-    src11 = _mm256_sub_epi32(src11, flt11); \
-    src21 = _mm256_sub_epi32(src21, flt21); \
-    __m256i sum0 = _mm256_add_epi32(flt00, flt01); \
-    __m256i sum1 = _mm256_add_epi32(flt10, flt11); \
-    __m256i sum2 = _mm256_add_epi32(flt20, flt21); \
-    src_ptr0 += src_stride; \
-    src_ptr1 += src_stride; \
-    src_ptr2 += src_stride; \
-    flt_ptr0 += src_stride; \
-    flt_ptr1 += src_stride; \
-    flt_ptr2 += src_stride; \
-    __m256i flt02 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(flt_ptr0 + j - 1))); \
-    __m256i flt12 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(flt_ptr1 + j - 1))); \
-    __m256i flt22 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(flt_ptr2 + j - 1))); \
-    sum0 = _mm256_add_epi32(sum0, flt02); \
-    sum1 = _mm256_add_epi32(sum1, flt12); \
-    sum2 = _mm256_add_epi32(sum2, flt22); \
-    __m256i tmp0 = sum0; \
-    __m256i tmp1 = sum1; \
-    __m256i tmp2 = sum2; \
-    sum0 = _mm256_add_epi32(_mm256_permutevar8x32_epi32(tmp0, perm1), sum0); \
-    sum1 = _mm256_add_epi32(_mm256_permutevar8x32_epi32(tmp1, perm1), sum1); \
-    sum2 = _mm256_add_epi32(_mm256_permutevar8x32_epi32(tmp2, perm1), sum2); \
-    sum0 = _mm256_add_epi32(_mm256_permutevar8x32_epi32(tmp0, perm2), sum0); \
-    sum1 = _mm256_add_epi32(_mm256_permutevar8x32_epi32(tmp1, perm2), sum1); \
-    sum2 = _mm256_add_epi32(_mm256_permutevar8x32_epi32(tmp2, perm2), sum2); \
-    sum0 = _mm256_add_epi32(sum0, _mm256_permutevar8x32_epi32(src01, perm1)); \
-    sum1 = _mm256_add_epi32(sum1, _mm256_permutevar8x32_epi32(src11, perm1)); \
-    sum2 = _mm256_add_epi32(sum2, _mm256_permutevar8x32_epi32(src21, perm1)); \
-    __m256i mask_end = _mm256_set_epi64x(0x0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF); \
-    sum0 = _mm256_add_epi32(sum0, sum1); \
-    sum0 = _mm256_add_epi32(sum0, sum2); \
-    sum0 = _mm256_and_si256(mask_end, sum0); \
-    _mm256_storeu_si256((__m256i*)sum, sum0); \
+	*accum = 0; \
+	for (int theta = 0; theta < 3; ++theta) { \
+		int32_t sum = 0; \
+		int32_t *src_ptr = angles[theta]; \
+		int32_t *flt_ptr = flt_angles[theta]; \
+		src_ptr += (src_stride * (i - 1)); \
+		flt_ptr += (src_stride * (i - 1)); \
+		sum += flt_ptr[j - 1]; \
+		sum += flt_ptr[j]; \
+		sum += flt_ptr[j + 1]; \
+		src_ptr += src_stride; \
+		flt_ptr += src_stride; \
+		sum += flt_ptr[j - 1]; \
+		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[j]))+ add_bef_shift)>>shift);\
+		sum += flt_ptr[j + 1]; \
+		src_ptr += src_stride; \
+		flt_ptr += src_stride; \
+		sum += flt_ptr[j - 1]; \
+		sum += flt_ptr[j]; \
+		sum += flt_ptr[j + 1]; \
+		*accum += sum; \
+	} \
 }
 
 // i = 1,..,h-2, j = 0: indices y: i-1,i,i+1, x: 1,0,1
@@ -464,122 +418,6 @@ static inline int64_t mm_hadd_epi64(__m128i v)
 		sum += flt_ptr[j - 1]; \
 		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[j]))+ add_bef_shift)>>shift);\
 		sum += flt_ptr[j + 1]; \
-		sum += flt_ptr[j - 1]; \
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		*accum += sum; \
-	} \
-}
-
-#define I4_ADM_CM_THRESH_S_I_J_avx256(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift,mask_msb_shift,sum) \
-{ \
-        __m256i add_bef_shift_256 = _mm256_set1_epi64x(add_bef_shift); \
-        int32_t *src_ptr0 = angles[0]; \
-        int32_t *flt_ptr0 = flt_angles[0]; \
-        int32_t *src_ptr1 = angles[1]; \
-        int32_t *flt_ptr1 = flt_angles[1]; \
-        int32_t *src_ptr2 = angles[2]; \
-        int32_t *flt_ptr2 = flt_angles[2]; \
-        src_ptr0 += (src_stride * (i - 1)); \
-        flt_ptr0 += (src_stride * (i - 1)); \
-        src_ptr1 += (src_stride * (i - 1)); \
-        flt_ptr1 += (src_stride * (i - 1)); \
-        src_ptr2 += (src_stride * (i - 1)); \
-        flt_ptr2 += (src_stride * (i - 1)); \
-        __m256i flt00 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(flt_ptr0 + j - 1))); \
-        __m256i flt10 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(flt_ptr1 + j - 1))); \
-        __m256i flt20 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(flt_ptr2 + j - 1))); \
-        src_ptr0 += src_stride; \
-        flt_ptr0 += src_stride; \
-        src_ptr1 += src_stride; \
-        flt_ptr1 += src_stride; \
-        src_ptr2 += src_stride; \
-        flt_ptr2 += src_stride; \
-        __m256i src01 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(src_ptr0 + j - 1))); \
-        __m256i src11 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(src_ptr1 + j - 1))); \
-        __m256i src21 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(src_ptr2 + j - 1))); \
-        __m256i flt01 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(flt_ptr0 + j - 1))); \
-        __m256i flt11 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(flt_ptr1 + j - 1))); \
-        __m256i flt21 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(flt_ptr2 + j - 1))); \
-        __m256i mask_src01_ltz = _mm256_cmpgt_epi64(_mm256_setzero_si256(), src01); \
-        __m256i mask_src11_ltz = _mm256_cmpgt_epi64(_mm256_setzero_si256(), src11); \
-        __m256i mask_src21_ltz = _mm256_cmpgt_epi64(_mm256_setzero_si256(), src21); \
-        __m256i src01_us = _mm256_and_si256(_mm256_mul_epi32(src01, _mm256_set1_epi32(-1)), mask_src01_ltz); \
-        __m256i src11_us = _mm256_and_si256(_mm256_mul_epi32(src11, _mm256_set1_epi32(-1)), mask_src11_ltz); \
-        __m256i src21_us = _mm256_and_si256(_mm256_mul_epi32(src21, _mm256_set1_epi32(-1)), mask_src21_ltz); \
-        src01 = _mm256_andnot_si256(mask_src01_ltz, src01); \
-        src11 = _mm256_andnot_si256(mask_src11_ltz, src11); \
-        src21 = _mm256_andnot_si256(mask_src21_ltz, src21); \
-        src01 = _mm256_or_si256(src01, src01_us); \
-        src11 = _mm256_or_si256(src11, src11_us); \
-        src21 = _mm256_or_si256(src21, src21_us); \
-        __m256i i4_one_by_15 = _mm256_set1_epi64x(I4_ONE_BY_15); \
-        src01 = _mm256_add_epi64(_mm256_mul_epi32(src01, i4_one_by_15), add_bef_shift_256); \
-        src11 = _mm256_add_epi64(_mm256_mul_epi32(src11, i4_one_by_15), add_bef_shift_256); \
-        src21 = _mm256_add_epi64(_mm256_mul_epi32(src21, i4_one_by_15), add_bef_shift_256); \
-        __m256i mask_signed01 = _mm256_and_si256(mask_msb_shift, _mm256_cmpgt_epi64(_mm256_setzero_si256(), src01)); \
-        __m256i mask_signed11 = _mm256_and_si256(mask_msb_shift, _mm256_cmpgt_epi64(_mm256_setzero_si256(), src11)); \
-        __m256i mask_signed21 = _mm256_and_si256(mask_msb_shift, _mm256_cmpgt_epi64(_mm256_setzero_si256(), src21)); \
-        src01 = _mm256_or_si256(_mm256_srli_epi64(src01, shift), mask_signed01); \
-        src11 = _mm256_or_si256(_mm256_srli_epi64(src11, shift), mask_signed11); \
-        src21 = _mm256_or_si256(_mm256_srli_epi64(src21, shift), mask_signed21); \
-        src01 = _mm256_sub_epi64(src01, flt01); \
-        src11 = _mm256_sub_epi64(src11, flt11); \
-        src21 = _mm256_sub_epi64(src21, flt21); \
-        __m256i sum0 = _mm256_add_epi64(flt00, flt01); \
-        __m256i sum1 = _mm256_add_epi64(flt10, flt11); \
-        __m256i sum2 = _mm256_add_epi64(flt20, flt21); \
-        src_ptr0 += src_stride; \
-        src_ptr1 += src_stride; \
-        src_ptr2 += src_stride; \
-        flt_ptr0 += src_stride; \
-        flt_ptr1 += src_stride; \
-        flt_ptr2 += src_stride; \
-        __m256i flt02 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(flt_ptr0 + j - 1))); \
-        __m256i flt12 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(flt_ptr1 + j - 1))); \
-        __m256i flt22 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(flt_ptr2 + j - 1))); \
-        sum0 = _mm256_add_epi64(sum0, flt02); \
-        sum1 = _mm256_add_epi64(sum1, flt12); \
-        sum2 = _mm256_add_epi64(sum2, flt22); \
-        __m256i tmp0 = sum0; \
-        __m256i tmp1 = sum1; \
-        __m256i tmp2 = sum2; \
-        sum0 = _mm256_add_epi64(sum0, _mm256_permute4x64_epi64(tmp0, 0x39)); \
-        sum1 = _mm256_add_epi64(sum1, _mm256_permute4x64_epi64(tmp1, 0x39)); \
-        sum2 = _mm256_add_epi64(sum2, _mm256_permute4x64_epi64(tmp2, 0x39)); \
-        sum0 = _mm256_add_epi64(sum0, _mm256_permute4x64_epi64(tmp0, 0x0E)); \
-        sum1 = _mm256_add_epi64(sum1, _mm256_permute4x64_epi64(tmp1, 0x0E)); \
-        sum2 = _mm256_add_epi64(sum2, _mm256_permute4x64_epi64(tmp2, 0x0E)); \
-        sum0 = _mm256_add_epi64(sum0, _mm256_permute4x64_epi64(src01, 0x39)); \
-        sum1 = _mm256_add_epi64(sum1, _mm256_permute4x64_epi64(src11, 0x39)); \
-        sum2 = _mm256_add_epi64(sum2, _mm256_permute4x64_epi64(src21, 0x39)); \
-        __m256i mask_end = _mm256_set_epi64x(0x0, 0x0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF); \
-        sum0 = _mm256_add_epi64(sum0, sum1); \
-        sum0 = _mm256_add_epi64(sum0, sum2); \
-        sum0 = _mm256_and_si256(mask_end, sum0); \
-        _mm256_storeu_si256((__m256i*)sum, sum0); \
-    }
-
-// i = 1,..,h-2, j = 1,..,w-2: indices y: i-1,i,i+1, x: j-1,j,j+1
-#define I4_ADM_CM_THRESH_S_I_J(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t sum = 0; \
-		int32_t *src_ptr = angles[theta]; \
-		int32_t *flt_ptr = flt_angles[theta]; \
-		src_ptr += (src_stride * (i - 1)); \
-		flt_ptr += (src_stride * (i - 1)); \
-		sum += flt_ptr[j - 1]; \
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[j - 1]; \
-		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[j]))+ add_bef_shift)>>shift);\
-		sum += flt_ptr[j + 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
 		sum += flt_ptr[j - 1]; \
 		sum += flt_ptr[j]; \
 		sum += flt_ptr[j + 1]; \
@@ -1950,6 +1788,47 @@ dwt_quant_step(const struct dwt_model_params *params, int lambda, int theta,
     return Q;
 }
 
+/* band-merged row sum of the filtered coefficients: dst[p] = sum over bands of flt[band][row][col0 + p] */
+static inline void adm_cm_row_sum_avx2(int32_t *dst, int16_t *const flt[3], int row, int stride, int col0, int n)
+{
+    const size_t off = (size_t)row * stride + col0;
+    int p = 0;
+    for (; p + 8 <= n; p += 8) {
+        __m256i sum = _mm256_add_epi32(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(flt[0] + off + p))),
+                                       _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(flt[1] + off + p))));
+        sum = _mm256_add_epi32(sum, _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(flt[2] + off + p))));
+        _mm256_storeu_si256((__m256i *)(dst + p), sum);
+    }
+    for (; p < n; p++)
+        dst[p] = flt[0][off + p] + flt[1][off + p] + flt[2][off + p];
+}
+
+/* centre term of the threshold: sum over bands of (round(|csf| / 15) - flt) at each column */
+static inline void adm_cm_centre_avx2(int32_t *dst, int16_t *const ang[3], int16_t *const flt[3], int row, int stride,
+                                      int col0, int n)
+{
+    const size_t off = (size_t)row * stride + col0;
+    const __m256i one_by_15 = _mm256_set1_epi32(ONE_BY_15);
+    const __m256i round = _mm256_set1_epi32(2048);
+    int p = 0;
+    for (; p + 8 <= n; p += 8) {
+        __m256i acc = _mm256_setzero_si256();
+        for (int b = 0; b < 3; b++) {
+            __m256i a = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(ang[b] + off + p)));
+            const __m256i f = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(flt[b] + off + p)));
+            a = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(_mm256_abs_epi32(a), one_by_15), round), 12);
+            acc = _mm256_add_epi32(acc, _mm256_sub_epi32(a, f));
+        }
+        _mm256_storeu_si256((__m256i *)(dst + p), acc);
+    }
+    for (; p < n; p++) {
+        int32_t c = 0;
+        for (int b = 0; b < 3; b++)
+            c += (int16_t)(((ONE_BY_15 * abs((int32_t)ang[b][off + p])) + 2048) >> 12) - flt[b][off + p];
+        dst[p] = c;
+    }
+}
+
 float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
                     double adm_norm_view_dist, int adm_ref_display_height,
                     int adm_csf_mode, double adm_csf_scale,
@@ -2049,8 +1928,6 @@ float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
     const int start_row = (top > 1) ? top : 1;
     const int end_row = (bottom < (h - 1)) ? bottom : (h - 1);
 
-    int end_col_mod6 = end_col - ((end_col - start_col) % 6);
-
     int i, j;
     int64_t val;
     int32_t xh, xv, xd, thr;
@@ -2131,9 +2008,23 @@ float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
 
     if ((left > 0) && (right <= (w - 1))) /* Completely within frame */
     {
-        __m256i i_rfactor0 = _mm256_and_si256(_mm256_set1_epi32(i_rfactor[0]), _mm256_set_epi64x(0x0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF));
-        __m256i i_rfactor1 = _mm256_and_si256(_mm256_set1_epi32(i_rfactor[1]), _mm256_set_epi64x(0x0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF));
-        __m256i i_rfactor2 = _mm256_and_si256(_mm256_set1_epi32(i_rfactor[2]), _mm256_set_epi64x(0x0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF));
+        const __m256i i_rfactor0 = _mm256_set1_epi32(i_rfactor[0]);
+        const __m256i i_rfactor1 = _mm256_set1_epi32(i_rfactor[1]);
+        const __m256i i_rfactor2 = _mm256_set1_epi32(i_rfactor[2]);
+
+        const int n_out = end_col - start_col;
+        const int n_vec = n_out & ~7;
+        const int n_t = n_out + 2;
+        const int n_tp = (n_t + 15) & ~15;
+        int32_t *work = buf->cm_scratch;
+        int32_t *row_sum[3] = { NULL, NULL, NULL };
+        int32_t *t_row = NULL, *c_row = NULL;
+        if (n_out > 0 && end_row > start_row) {
+            row_sum[0] = work; row_sum[1] = work + n_tp; row_sum[2] = work + 2 * n_tp;
+            t_row = work + 3 * n_tp; c_row = work + 4 * n_tp;
+            adm_cm_row_sum_avx2(row_sum[0], flt_angles, start_row - 1, csf_a_stride, start_col - 1, n_t);
+            adm_cm_row_sum_avx2(row_sum[1], flt_angles, start_row, csf_a_stride, start_col - 1, n_t);
+        }
 
         for (i = start_row; i < end_row; ++i) {
             accum_inner_h = 0;
@@ -2143,16 +2034,30 @@ float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
             accum_inner_v_lo_256 = accum_inner_v_hi_256 = _mm256_setzero_si256();
             accum_inner_d_lo_256 = accum_inner_d_hi_256 = _mm256_setzero_si256();
 
-            for (j = start_col; j < end_col_mod6; j += 6) {
-                xh_256 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(src->band_h + i * src_stride + j)));
-                xv_256 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(src->band_v + i * src_stride + j)));
-                xd_256 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(src->band_d + i * src_stride + j)));
+            /* rolling vertical sum: only the new row i + 1 is summed over the bands */
+            adm_cm_row_sum_avx2(row_sum[2], flt_angles, i + 1, csf_a_stride, start_col - 1, n_t);
+            for (int p = 0; p < n_t; p += 8) {
+                __m256i t = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(row_sum[0] + p)),
+                                             _mm256_loadu_si256((const __m256i *)(row_sum[1] + p)));
+                t = _mm256_add_epi32(t, _mm256_loadu_si256((const __m256i *)(row_sum[2] + p)));
+                _mm256_storeu_si256((__m256i *)(t_row + p), t);
+            }
+            adm_cm_centre_avx2(c_row, angles, flt_angles, i, csf_a_stride, start_col, n_out);
+
+            for (int q = 0; q < n_vec; q += 8) {
+                const int col = start_col + q;
+                xh_256 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(src->band_h + i * src_stride + col)));
+                xv_256 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(src->band_v + i * src_stride + col)));
+                xd_256 = _mm256_cvtepi16_epi32(_mm_loadu_si128((__m128i*)(src->band_d + i * src_stride + col)));
 
                 xh_256 = _mm256_mullo_epi32(xh_256, i_rfactor0);
                 xv_256 = _mm256_mullo_epi32(xv_256, i_rfactor1);
                 xd_256 = _mm256_mullo_epi32(xd_256, i_rfactor2);
 
-                ADM_CM_THRESH_S_I_J_avx256(angles, flt_angles, csf_a_stride, &thr, w, h, i, j, &thr_256);
+                thr_256 = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(t_row + q)),
+                                           _mm256_loadu_si256((const __m256i *)(t_row + q + 1)));
+                thr_256 = _mm256_add_epi32(thr_256, _mm256_loadu_si256((const __m256i *)(t_row + q + 2)));
+                thr_256 = _mm256_add_epi32(thr_256, _mm256_loadu_si256((const __m256i *)(c_row + q)));
 
                 ADM_CM_ACCUM_ROUND_avx256(xh_256, thr_256, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
                                 add_shift_xhcub, shift_xhcub, accum_inner_h_lo_256, accum_inner_h_hi_256);
@@ -2173,12 +2078,13 @@ float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
             __m128i r2_d = _mm_add_epi64(_mm256_castsi256_si128(accum_inner_d_lo_256), _mm256_extracti128_si256(accum_inner_d_lo_256, 1));
             int64_t res_d = mm_hadd_epi64(r2_d);
 
-            for (j = end_col_mod6; j < end_col; ++j) {
+            for (int q = n_vec; q < n_out; ++q) {
+                j = start_col + q;
                 xh = src->band_h[i * src_stride + j] * i_rfactor[0];
                 xv = src->band_v[i * src_stride + j] * i_rfactor[1];
                 xd = src->band_d[i * src_stride + j] * i_rfactor[2];
 
-                ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j);
+                thr = t_row[q] + t_row[q + 1] + t_row[q + 2] + c_row[q];
                 ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
                                    add_shift_xhcub, shift_xhcub, accum_inner_h);
 
@@ -2192,6 +2098,11 @@ float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
             accum_h += (accum_inner_h + res_h + add_shift_inner_accum) >> shift_inner_accum;
             accum_v += (accum_inner_v + res_v + add_shift_inner_accum) >> shift_inner_accum;
             accum_d += (accum_inner_d + res_d + add_shift_inner_accum) >> shift_inner_accum;
+
+            int32_t *oldest = row_sum[0];
+            row_sum[0] = row_sum[1];
+            row_sum[1] = row_sum[2];
+            row_sum[2] = oldest;
         }
     }
     else if ((left <= 0) && (right <= (w - 1))) /* Right border within frame, left outside */
@@ -2405,6 +2316,52 @@ float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
     return (num_scale_h + num_scale_v + num_scale_d);
 }
 
+/* band-merged row sum of the filtered coefficients: dst[p] = sum over bands of flt[band][row][col0 + p] */
+static inline void i4_adm_cm_row_sum_avx2(int32_t *dst, int32_t *const flt[3], int row, int stride, int col0, int n)
+{
+    const size_t off = (size_t)row * stride + col0;
+    int p = 0;
+    for (; p + 8 <= n; p += 8) {
+        __m256i sum = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(flt[0] + off + p)),
+                                       _mm256_loadu_si256((const __m256i *)(flt[1] + off + p)));
+        sum = _mm256_add_epi32(sum, _mm256_loadu_si256((const __m256i *)(flt[2] + off + p)));
+        _mm256_storeu_si256((__m256i *)(dst + p), sum);
+    }
+    for (; p < n; p++)
+        dst[p] = flt[0][off + p] + flt[1][off + p] + flt[2][off + p];
+}
+
+/* centre term of the threshold: sum over bands of (round(|csf| / 15) - flt) at each column */
+static inline void i4_adm_cm_centre_avx2(int32_t *dst, int32_t *const ang[3], int32_t *const flt[3], int row,
+                                         int stride, int col0, int n, int32_t add_bef_shift, uint32_t shift)
+{
+    const size_t off = (size_t)row * stride + col0;
+    const __m256i one_by_15 = _mm256_set1_epi64x(I4_ONE_BY_15);
+    const __m256i round = _mm256_set1_epi64x(add_bef_shift);
+    const __m128i cnt = _mm_cvtsi32_si128((int)shift);
+    const __m256i lo32 = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+    int p = 0;
+    for (; p + 4 <= n; p += 4) {
+        __m128i acc = _mm_setzero_si128();
+        for (int b = 0; b < 3; b++) {
+            const __m128i a32 = _mm_abs_epi32(_mm_loadu_si128((const __m128i *)(ang[b] + off + p)));
+            __m256i a = _mm256_cvtepu32_epi64(a32);
+            a = _mm256_srl_epi64(_mm256_add_epi64(_mm256_mul_epi32(a, one_by_15), round), cnt);
+            const __m128i r = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(a, lo32));
+            const __m128i f = _mm_loadu_si128((const __m128i *)(flt[b] + off + p));
+            acc = _mm_add_epi32(acc, _mm_sub_epi32(r, f));
+        }
+        _mm_storeu_si128((__m128i *)(dst + p), acc);
+    }
+    for (; p < n; p++) {
+        int32_t c = 0;
+        for (int b = 0; b < 3; b++)
+            c += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t)ang[b][off + p])) + add_bef_shift) >> shift) -
+                 flt[b][off + p];
+        dst[p] = c;
+    }
+}
+
 float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride, int scale,
                        double adm_norm_view_dist, int adm_ref_display_height,
                        int adm_csf_mode, double adm_csf_scale,
@@ -2470,7 +2427,6 @@ float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_str
                              pow(2,(36 - shift_cub - shift_inner_accum)) };
 
     __m256i mask_msb_shift_dst = _mm256_set1_epi64x(0xFFFFFFF000000000);
-    __m256i mask_msb_shift_flt = _mm256_set1_epi64x(0xFFFFFFFF00000000);
 
     const int32_t shift_sq = 30;
     const int32_t add_shift_sq = 536870912; //2^29
@@ -2491,7 +2447,6 @@ float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_str
     const int start_row = (top > 1) ? top : 1;
     const int end_row = (bottom < (h - 1)) ? bottom : (h - 1);
 
-    int end_col_mod2 = end_col - ((end_col - start_col) % 2);
 
     int i, j;
     int32_t xh, xv, xd, thr;
@@ -2573,9 +2528,23 @@ float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_str
 
     if ((left > 0) && (right <= (w - 1))) /* Completely within frame */
     {
-        __m256i rfactor0 = _mm256_and_si256(_mm256_set1_epi32(rfactor[0]), _mm256_set_epi64x(0x0, 0x0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF));
-        __m256i rfactor1 = _mm256_and_si256(_mm256_set1_epi32(rfactor[1]), _mm256_set_epi64x(0x0, 0x0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF));
-        __m256i rfactor2 = _mm256_and_si256(_mm256_set1_epi32(rfactor[2]), _mm256_set_epi64x(0x0, 0x0, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF));
+        const __m256i rfactor0 = _mm256_set1_epi64x(rfactor[0]);
+        const __m256i rfactor1 = _mm256_set1_epi64x(rfactor[1]);
+        const __m256i rfactor2 = _mm256_set1_epi64x(rfactor[2]);
+
+        const int n_out = end_col - start_col;
+        const int n_vec = n_out & ~3;
+        const int n_t = n_out + 2;
+        const int n_tp = (n_t + 15) & ~15;
+        int32_t *work = buf->cm_scratch;
+        int32_t *row_sum[3] = { NULL, NULL, NULL };
+        int32_t *t_row = NULL, *c_row = NULL;
+        if (n_out > 0 && end_row > start_row) {
+            row_sum[0] = work; row_sum[1] = work + n_tp; row_sum[2] = work + 2 * n_tp;
+            t_row = work + 3 * n_tp; c_row = work + 4 * n_tp;
+            i4_adm_cm_row_sum_avx2(row_sum[0], flt_angles, start_row - 1, csf_a_stride, start_col - 1, n_t);
+            i4_adm_cm_row_sum_avx2(row_sum[1], flt_angles, start_row, csf_a_stride, start_col - 1, n_t);
+        }
 
         for (i = start_row; i < end_row; ++i)
         {
@@ -2587,13 +2556,24 @@ float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_str
             accum_inner_v_256 = _mm256_setzero_si256();
             accum_inner_d_256 = _mm256_setzero_si256();
 
-            for (j = start_col; j < end_col_mod2; j+=2)
-            {
-                xh_256 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(src->band_h + i * src_stride + j)));
-                xv_256 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(src->band_v + i * src_stride + j)));
-                xd_256 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(src->band_d + i * src_stride + j)));
+            /* rolling vertical sum: only the new row i + 1 is summed over the bands */
+            i4_adm_cm_row_sum_avx2(row_sum[2], flt_angles, i + 1, csf_a_stride, start_col - 1, n_t);
+            for (int p = 0; p < n_t; p += 8) {
+                __m256i t = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(row_sum[0] + p)),
+                                             _mm256_loadu_si256((const __m256i *)(row_sum[1] + p)));
+                t = _mm256_add_epi32(t, _mm256_loadu_si256((const __m256i *)(row_sum[2] + p)));
+                _mm256_storeu_si256((__m256i *)(t_row + p), t);
+            }
+            i4_adm_cm_centre_avx2(c_row, angles, flt_angles, i, csf_a_stride, start_col, n_out,
+                                  add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
 
-                __m256i add_shift = _mm256_set1_epi64x(add_bef_shift_dst[scale - 1]);
+            const __m256i add_shift = _mm256_set1_epi64x(add_bef_shift_dst[scale - 1]);
+            for (int q = 0; q < n_vec; q += 4)
+            {
+                const int col = start_col + q;
+                xh_256 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(src->band_h + i * src_stride + col)));
+                xv_256 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(src->band_v + i * src_stride + col)));
+                xd_256 = _mm256_cvtepi32_epi64(_mm_loadu_si128((__m128i*)(src->band_d + i * src_stride + col)));
 
                 xh_256 = _mm256_add_epi64(_mm256_mul_epi32(xh_256, rfactor0), add_shift);
                 __m256i xh_mask_msb_shift_dst = _mm256_and_si256(mask_msb_shift_dst, _mm256_cmpgt_epi64(_mm256_setzero_si256(), xh_256));
@@ -2607,8 +2587,11 @@ float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_str
                 __m256i xd_mask_msb_shift_dst = _mm256_and_si256(mask_msb_shift_dst, _mm256_cmpgt_epi64(_mm256_setzero_si256(), xd_256));
                 xd_256 = _mm256_or_si256(_mm256_srli_epi64(xd_256, shift_dst[scale - 1]), xd_mask_msb_shift_dst);
 
-                I4_ADM_CM_THRESH_S_I_J_avx256(angles, flt_angles, csf_a_stride, &thr, w, h, i, j,
-                                                add_bef_shift_flt[scale - 1], shift_flt[scale - 1], mask_msb_shift_flt, &thr_256);
+                __m128i thr_128 = _mm_add_epi32(_mm_loadu_si128((const __m128i *)(t_row + q)),
+                                                _mm_loadu_si128((const __m128i *)(t_row + q + 1)));
+                thr_128 = _mm_add_epi32(thr_128, _mm_loadu_si128((const __m128i *)(t_row + q + 2)));
+                thr_128 = _mm_add_epi32(thr_128, _mm_loadu_si128((const __m128i *)(c_row + q)));
+                thr_256 = _mm256_cvtepi32_epi64(thr_128);
 
                 I4_ADM_CM_ACCUM_ROUND_avx256(xh_256, thr_256, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
                                       add_shift_cub, shift_cub, accum_inner_h_256);
@@ -2629,16 +2612,16 @@ float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_str
             __m128i r2_d = _mm_add_epi64(_mm256_castsi256_si128(accum_inner_d_256), _mm256_extracti128_si256(accum_inner_d_256, 1));
             int64_t res_d = mm_hadd_epi64(r2_d);
 
-            for (j = end_col_mod2; j < end_col; ++j)
+            for (int q = n_vec; q < n_out; ++q)
             {
+                j = start_col + q;
                 xh = (int32_t)((((int64_t)src->band_h[i * src_stride + j] * rfactor[0]) +
                     add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
                 xv = (int32_t)((((int64_t)src->band_v[i * src_stride + j] * rfactor[1]) +
                     add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
                 xd = (int32_t)((((int64_t)src->band_d[i * src_stride + j] * rfactor[2]) +
                     add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                I4_ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j,
-                                               add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
+                thr = t_row[q] + t_row[q + 1] + t_row[q + 2] + c_row[q];
 
                 I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
                                       add_shift_cub, shift_cub, accum_inner_h);
@@ -2651,6 +2634,11 @@ float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_str
             accum_h += (accum_inner_h + res_h + add_shift_inner_accum) >> shift_inner_accum;
             accum_v += (accum_inner_v + res_v + add_shift_inner_accum) >> shift_inner_accum;
             accum_d += (accum_inner_d + res_d + add_shift_inner_accum) >> shift_inner_accum;
+
+            int32_t *oldest = row_sum[0];
+            row_sum[0] = row_sum[1];
+            row_sum[1] = row_sum[2];
+            row_sum[2] = oldest;
         }
     }
     else if ((left <= 0) && (right <= (w - 1))) /* Right border within frame, left outside */

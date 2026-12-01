@@ -1514,6 +1514,21 @@ float adm_csf_den_s123(const i4_adm_dwt_band_t *src, int scale, int w, int h,
     return (den_scale_h + den_scale_v + den_scale_d);
 }
 
+/* band-merged row sum of the filtered coefficients: dst[p] = sum over bands of flt[band][row][col0 + p] */
+static void adm_cm_row_sum(int32_t *dst, int16_t *const flt[3], int row, int stride, int col0, int n)
+{
+    const size_t off = (size_t)row * stride + col0;
+    for (int p = 0; p < n; p++)
+        dst[p] = flt[0][off + p] + flt[1][off + p] + flt[2][off + p];
+}
+
+static void i4_adm_cm_row_sum(int32_t *dst, int32_t *const flt[3], int row, int stride, int col0, int n)
+{
+    const size_t off = (size_t)row * stride + col0;
+    for (int p = 0; p < n; p++)
+        dst[p] = flt[0][off + p] + flt[1][off + p] + flt[2][off + p];
+}
+
 float adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
                     double adm_norm_view_dist, int adm_ref_display_height, int adm_csf_mode,
                     double adm_csf_scale, double adm_csf_diag_scale, double adm_noise_weight, bool measure_aim)
@@ -1686,15 +1701,39 @@ float adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
 
     if ((left > 0) && (right <= (w - 1))) /* Completely within frame */
     {
+        const int n_out = end_col - start_col;
+        const int n_t = n_out + 2;
+        const int n_tp = (n_t + 15) & ~15;
+        int32_t *work = buf->cm_scratch;
+        int32_t *row_sum[3] = { NULL, NULL, NULL };
+        int32_t *t_row = NULL;
+        if (n_out > 0 && end_row > start_row) {
+            row_sum[0] = work; row_sum[1] = work + n_tp; row_sum[2] = work + 2 * n_tp;
+            t_row = work + 3 * n_tp;
+            adm_cm_row_sum(row_sum[0], flt_angles, start_row - 1, csf_a_stride, start_col - 1, n_t);
+            adm_cm_row_sum(row_sum[1], flt_angles, start_row, csf_a_stride, start_col - 1, n_t);
+        }
         for (i = start_row; i < end_row; ++i) {
             accum_inner_h = 0;
             accum_inner_v = 0;
             accum_inner_d = 0;
+
+            /* rolling vertical sum: only the new row i + 1 is summed over the bands */
+            adm_cm_row_sum(row_sum[2], flt_angles, i + 1, csf_a_stride, start_col - 1, n_t);
+            for (int p = 0; p < n_t; p++)
+                t_row[p] = row_sum[0][p] + row_sum[1][p] + row_sum[2][p];
+
             for (j = start_col; j < end_col; ++j) {
+                const int q = j - start_col;
                 xh = src->band_h[i * src_stride + j] * i_rfactor[0];
                 xv = src->band_v[i * src_stride + j] * i_rfactor[1];
                 xd = src->band_d[i * src_stride + j] * i_rfactor[2];
-                ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j);
+
+                thr = t_row[q] + t_row[q + 1] + t_row[q + 2];
+                for (int theta = 0; theta < 3; ++theta) {
+                    const size_t idx = (size_t)i * csf_a_stride + j;
+                    thr += (int16_t)(((ONE_BY_15 * abs((int32_t)angles[theta][idx])) + 2048) >> 12) - flt_angles[theta][idx];
+                }
 
                 ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
                                    add_shift_xhcub, shift_xhcub, accum_inner_h);
@@ -1706,6 +1745,11 @@ float adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
             accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
             accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
             accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
+
+            int32_t *oldest = row_sum[0];
+            row_sum[0] = row_sum[1];
+            row_sum[1] = row_sum[2];
+            row_sum[2] = oldest;
         }
     }
     else if ((left <= 0) && (right <= (w - 1))) /* Right border within frame, left outside */
@@ -2083,22 +2127,45 @@ float i4_adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride, 
 
     if ((left > 0) && (right <= (w - 1))) /* Completely within frame */
     {
+        const int n_out = end_col - start_col;
+        const int n_t = n_out + 2;
+        const int n_tp = (n_t + 15) & ~15;
+        int32_t *work = buf->cm_scratch;
+        int32_t *row_sum[3] = { NULL, NULL, NULL };
+        int32_t *t_row = NULL;
+        if (n_out > 0 && end_row > start_row) {
+            row_sum[0] = work; row_sum[1] = work + n_tp; row_sum[2] = work + 2 * n_tp;
+            t_row = work + 3 * n_tp;
+            i4_adm_cm_row_sum(row_sum[0], flt_angles, start_row - 1, csf_a_stride, start_col - 1, n_t);
+            i4_adm_cm_row_sum(row_sum[1], flt_angles, start_row, csf_a_stride, start_col - 1, n_t);
+        }
         for (i = start_row; i < end_row; ++i)
         {
             accum_inner_h = 0;
             accum_inner_v = 0;
             accum_inner_d = 0;
+
+            /* rolling vertical sum: only the new row i + 1 is summed over the bands */
+            i4_adm_cm_row_sum(row_sum[2], flt_angles, i + 1, csf_a_stride, start_col - 1, n_t);
+            for (int p = 0; p < n_t; p++)
+                t_row[p] = row_sum[0][p] + row_sum[1][p] + row_sum[2][p];
+
             for (j = start_col; j < end_col; ++j)
             {
-
+                const int q = j - start_col;
                 xh = (int32_t)((((int64_t)src->band_h[i * src_stride + j] * rfactor[0]) +
                     add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
                 xv = (int32_t)((((int64_t)src->band_v[i * src_stride + j] * rfactor[1]) +
                     add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
                 xd = (int32_t)((((int64_t)src->band_d[i * src_stride + j] * rfactor[2]) +
                     add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                I4_ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j,
-                                               add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
+
+                thr = t_row[q] + t_row[q + 1] + t_row[q + 2];
+                for (int theta = 0; theta < 3; ++theta) {
+                    const size_t idx = (size_t)i * csf_a_stride + j;
+                    thr += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t)angles[theta][idx])) +
+                                      add_bef_shift_flt[scale - 1]) >> shift_flt[scale - 1]) - flt_angles[theta][idx];
+                }
 
                 I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
                                       add_shift_cub, shift_cub, accum_inner_h);
@@ -2110,6 +2177,11 @@ float i4_adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride, 
             accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
             accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
             accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
+
+            int32_t *oldest = row_sum[0];
+            row_sum[0] = row_sum[1];
+            row_sum[1] = row_sum[2];
+            row_sum[2] = oldest;
         }
     }
     else if ((left <= 0) && (right <= (w - 1))) /* Right border within frame, left outside */
@@ -3127,6 +3199,11 @@ int adm_buffer_alloc(AdmBuffer *buf, int w, int h)
     if (!buf->buf_x_orig) goto fail;
     buf->buf_y_orig = aligned_malloc(buf->ind_size_y * 4, MAX_ALIGN);
     if (!buf->buf_y_orig) goto fail;
+    {
+        const size_t row_n = (buf->ind_size_x / sizeof(int32_t) + 15) & ~(size_t)15;
+        buf->cm_scratch = aligned_malloc((5 * row_n + 64) * sizeof(int32_t), MAX_ALIGN);
+        if (!buf->cm_scratch) goto fail;
+    }
 
     void *data_top = buf->data_buf;
     data_top = init_dwt_band(&buf->ref_dwt2, data_top, buf_sz_one / 2);
@@ -3163,6 +3240,7 @@ void adm_buffer_free(AdmBuffer *buf)
     if (buf->tmp_ref)     aligned_free(buf->tmp_ref);
     if (buf->buf_x_orig)  aligned_free(buf->buf_x_orig);
     if (buf->buf_y_orig)  aligned_free(buf->buf_y_orig);
+    if (buf->cm_scratch)  aligned_free(buf->cm_scratch);
     memset(buf, 0, sizeof(*buf));
 }
 

@@ -44,6 +44,7 @@ typedef struct AdmBuffer {
     void *tmp_ref;    // buffer for adm intermidiate data calculations
     void *buf_x_orig; // buffer for storing imgcoeff values along x.
     void *buf_y_orig; // buffer for storing imgcoeff values along y.
+    int32_t *cm_scratch; // row buffers for the adm_cm threshold, sized from ind_size_x
     int *ind_y[4], *ind_x[4];
 
     adm_dwt_band_t ref_dwt2;

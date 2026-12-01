@@ -664,8 +664,13 @@ static void check_adm_cm(void)
     const int modes[] = { ADM_CSF_MODE_WATSON97, ADM_CSF_MODE_BARTEN,
         ADM_CSF_MODE_BARTEN_WATSON_BLEND, ADM_CSF_MODE_BARTEN_WATSON_BLEND_MAE };
 #else
-    const size_t nb_sizes = sizeof(post_dwt_sizes) / sizeof(*post_dwt_sizes);
-    const struct adm_test_size *sizes = post_dwt_sizes;
+    struct adm_test_size cm_sizes[5 + 137];
+    size_t nb_sizes = 0;
+    for (size_t k = 0; k < sizeof(post_dwt_sizes) / sizeof(*post_dwt_sizes); k++)
+        cm_sizes[nb_sizes++] = post_dwt_sizes[k];
+    for (int sw = 34; sw <= 170; sw++)
+        cm_sizes[nb_sizes++] = (struct adm_test_size) { sw, 24 };
+    const struct adm_test_size *sizes = cm_sizes;
     const int modes[] = { DEFAULT_ADM_CSF_MODE };
 #endif
     for (size_t i = 0; i < nb_sizes; i++) {
@@ -740,7 +745,7 @@ static void check_adm_cm(void)
 #if ARCH_AARCH64
                     const bool different = memcmp(&ref, &new, sizeof(ref)) != 0;
 #else
-                    const float tol = 1e-4f * (fabsf(ref) + 1.0f);
+                    const float tol = 1e-6f * (fabsf(ref) + 1.0f);
                     const bool different = fabsf(ref - new) > tol;
 #endif
                     if (different) {
@@ -1206,8 +1211,12 @@ static void check_adm_i4_cm(void)
     };
     const size_t nb_sizes = sizeof(sizes) / sizeof(*sizes);
 #else
-    const struct adm_test_size *sizes = post_dwt_sizes;
-    const size_t nb_sizes = sizeof(post_dwt_sizes) / sizeof(*post_dwt_sizes);
+    struct adm_test_size sizes[5 + 137];
+    size_t nb_sizes = 0;
+    for (size_t k = 0; k < sizeof(post_dwt_sizes) / sizeof(*post_dwt_sizes); k++)
+        sizes[nb_sizes++] = post_dwt_sizes[k];
+    for (int sw = 34; sw <= 170; sw++)
+        sizes[nb_sizes++] = (struct adm_test_size) { sw, 24 };
 #endif
     for (size_t i = 0; i < nb_sizes; i++) {
         const int w = sizes[i].w, h = sizes[i].h;
@@ -1273,7 +1282,7 @@ static void check_adm_i4_cm(void)
 #if ARCH_AARCH64
                     const bool different = memcmp(&ref, &new, sizeof(ref)) != 0;
 #else
-                    const float tol = 1e-4f * (fabsf(ref) + 1.0f);
+                    const float tol = 1e-6f * (fabsf(ref) + 1.0f);
                     const bool different = fabsf(ref - new) > tol;
 #endif
                     if (different) {
