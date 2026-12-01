@@ -294,6 +294,15 @@ static void fill_band(int16_t *band, int rows, int stride)
                 (int16_t) ((checkasm_rand_uint32() % 16001) - 8000);
 }
 
+static void fill_band_range(int16_t *band, int rows, int stride, int range)
+{
+    if (!band) return;
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < stride; j++)
+            band[i * stride + j] =
+                (int16_t) ((int)(checkasm_rand_uint32() % (2 * range + 1)) - range);
+}
+
 static void copy_band(int16_t *dst, const int16_t *src, int rows, int stride)
 {
     if (!dst || !src) return;
@@ -314,6 +323,15 @@ static void fill_band_i32(int32_t *band, int rows, int stride)
         for (int j = 0; j < stride; j++)
             band[i * stride + j] =
                 (int32_t) ((checkasm_rand_uint32() % 16001) - 8000);
+}
+
+static void fill_band_i32_range(int32_t *band, int rows, int stride, int32_t range)
+{
+    if (!band) return;
+    for (int i = 0; i < rows; i++)
+        for (int j = 0; j < stride; j++)
+            band[i * stride + j] =
+                (int32_t) (checkasm_rand_uint32() % (2 * (uint32_t) range + 1)) - range;
 }
 
 static void copy_band_i32(int32_t *dst, const int32_t *src, int rows,
@@ -711,6 +729,23 @@ static void check_adm_cm(void)
         checkasm_declare(float, AdmBuffer *, int, int, int, int, double, int,
                           int, double, double, double, bool);
 
+        /* variant 1/2 make one decouple band small, so the threshold derived from the other is
+         * comparable to the value it is subtracted from instead of negligible */
+        for (int var = 0; var < 3; var++) {
+        /* the fixed-point scheme needs headroom that frames narrower than 32 bands do not have */
+        if (var && w_half < 32) continue;
+        if (var) {
+            const int small_idx = var - 1;
+            for (int b = 0; b < 2; b++) {
+                const int range = (b == small_idx) ? 300 : 8000;
+                fill_band_range(c_bands[b]->band_h, h_half, stride, range);
+                fill_band_range(c_bands[b]->band_v, h_half, stride, range);
+                fill_band_range(c_bands[b]->band_d, h_half, stride, range);
+                copy_band(a_bands[b]->band_h, c_bands[b]->band_h, h_half, stride);
+                copy_band(a_bands[b]->band_v, c_bands[b]->band_v, h_half, stride);
+                copy_band(a_bands[b]->band_d, c_bands[b]->band_d, h_half, stride);
+            }
+        }
         for (size_t m = 0; m < sizeof(modes) / sizeof(*modes); m++) {
             const int mode = modes[m];
             const double csf_scale = mode == ADM_CSF_MODE_BARTEN ?
@@ -728,8 +763,34 @@ static void check_adm_cm(void)
             const int display_height = DEFAULT_ADM_REF_DISPLAY_HEIGHT;
 #endif
             for (int aim = 0; aim <= 1; aim++) {
+                /* Variants 1 and 2 use csf arrays derived from the decouple bands, as in the
+                 * pipeline. The AVX-512 kernel derives them itself, so there the arrays under
+                 * test are poisoned instead of copied. */
+                bool fuse = (int)(w_half * ADM_BORDER_FACTOR - 0.5) > 0 &&
+                            (int)(h_half * ADM_BORDER_FACTOR - 0.5) > 0;
+#if ARCH_AARCH64
+                fuse = false; /* the NEON kernels do not fuse */
+#endif
+                buf_a.csf_fused = fuse;
+                if (fuse || var) {
+                    adm_csf(&buf_c, w_half, h_half, stride, view_dist, display_height, mode,
+                            csf_scale, csf_diag_scale, (bool) aim);
+                    adm_dwt_band_t *dst_b[2] = { &buf_a.csf_f, &buf_a.csf_a };
+                    adm_dwt_band_t *src_b[2] = { &buf_c.csf_f, &buf_c.csf_a };
+                    for (int pb = 0; pb < 2; pb++) {
+                        if (fuse) {
+                            memset(dst_b[pb]->band_h, 0x5a, h_half * stride * sizeof(int16_t));
+                            memset(dst_b[pb]->band_v, 0x5a, h_half * stride * sizeof(int16_t));
+                            memset(dst_b[pb]->band_d, 0x5a, h_half * stride * sizeof(int16_t));
+                        } else {
+                            copy_band(dst_b[pb]->band_h, src_b[pb]->band_h, h_half, stride);
+                            copy_band(dst_b[pb]->band_v, src_b[pb]->band_v, h_half, stride);
+                            copy_band(dst_b[pb]->band_d, src_b[pb]->band_d, h_half, stride);
+                        }
+                    }
+                }
                 if (checkasm_check_func(get_cm(checkasm_get_cpu_flags()),
-                                         "adm_cm_%dx%d_aim%d_csf%d", w, h, aim, mode))
+                                         "adm_cm_%dx%d_aim%d_csf%d_v%d", w, h, aim, mode, var))
                 {
                     const float ref = checkasm_call_ref(
                         &buf_c, w_half, h_half, src_stride, csf_stride,
@@ -753,6 +814,27 @@ static void check_adm_cm(void)
                             fprintf(stderr, "expected %f, got %f\n", ref, new);
                     }
 
+                    if (fuse) {
+                        /* the fused result must match the same kernel on stored csf arrays exactly */
+                        adm_dwt_band_t *dst_b[2] = { &buf_a.csf_f, &buf_a.csf_a };
+                        adm_dwt_band_t *src_b[2] = { &buf_c.csf_f, &buf_c.csf_a };
+                        for (int pb = 0; pb < 2; pb++) {
+                            copy_band(dst_b[pb]->band_h, src_b[pb]->band_h, h_half, stride);
+                            copy_band(dst_b[pb]->band_v, src_b[pb]->band_v, h_half, stride);
+                            copy_band(dst_b[pb]->band_d, src_b[pb]->band_d, h_half, stride);
+                        }
+                        buf_a.csf_fused = false;
+                        const float unfused = get_cm(checkasm_get_cpu_flags())(
+                            &buf_a, w_half, h_half, src_stride, csf_stride,
+                            view_dist, display_height, mode, csf_scale, csf_diag_scale,
+                            DEFAULT_ADM_NOISE_WEIGHT, (bool) aim);
+                        buf_a.csf_fused = true;
+                        if (memcmp(&unfused, &new, sizeof(new)) != 0) {
+                            if (checkasm_fail())
+                                fprintf(stderr, "fused %.9g, unfused %.9g\n", new, unfused);
+                        }
+                    }
+
                     checkasm_bench_new(&buf_a, w_half, h_half, src_stride, csf_stride,
                                         view_dist, display_height,
                                         mode,
@@ -761,6 +843,8 @@ static void check_adm_cm(void)
                                         DEFAULT_ADM_NOISE_WEIGHT, (bool) aim);
                 }
             }
+        }
+
         }
 
         adm_buffer_free(&buf_c);
@@ -1260,11 +1344,51 @@ static void check_adm_i4_cm(void)
         checkasm_declare(float, AdmBuffer *, int, int, int, int, int, double,
                           int, int, double, double, double, bool);
 
+        /* Variant 1 scales the decouple bands up. With the small default range the fixed-point
+         * rfactor reduces the restored values to about zero, so only the noise floor is compared. */
+        for (int var = 0; var < 2; var++) {
+        if (var && w_half < 32) continue;
+        if (var) {
+            for (int b = 0; b < 2; b++) {
+                fill_band_i32_range(c_bands[b]->band_h, h_half, stride, 0x1000000);
+                fill_band_i32_range(c_bands[b]->band_v, h_half, stride, 0x1000000);
+                fill_band_i32_range(c_bands[b]->band_d, h_half, stride, 0x1000000);
+                copy_band_i32(a_bands[b]->band_h, c_bands[b]->band_h, h_half, stride);
+                copy_band_i32(a_bands[b]->band_v, c_bands[b]->band_v, h_half, stride);
+                copy_band_i32(a_bands[b]->band_d, c_bands[b]->band_d, h_half, stride);
+            }
+        }
         for (int scale = 1; scale <= 3; scale++) {
             for (int aim = 0; aim <= 1; aim++) {
+                /* The kernels derive the csf values from the decouple bands, so the
+                 * reference gets them from i4_adm_csf and the arrays under test are poisoned. */
+                bool fuse = (int)(w_half * ADM_BORDER_FACTOR - 0.5) > 0 &&
+                            (int)(h_half * ADM_BORDER_FACTOR - 0.5) > 0;
+#if ARCH_AARCH64
+                fuse = false; /* the NEON kernels do not fuse */
+#endif
+                buf_a.csf_fused = fuse;
+                if (fuse || var) {
+                    i4_adm_csf(&buf_c, scale, w_half, h_half, stride, DEFAULT_ADM_NORM_VIEW_DIST,
+                               DEFAULT_ADM_REF_DISPLAY_HEIGHT, DEFAULT_ADM_CSF_MODE,
+                               DEFAULT_ADM_CSF_SCALE, DEFAULT_ADM_CSF_DIAG_SCALE, (bool) aim);
+                    i4_adm_dwt_band_t *dst_b[2] = { &buf_a.i4_csf_f, &buf_a.i4_csf_a };
+                    i4_adm_dwt_band_t *src_b[2] = { &buf_c.i4_csf_f, &buf_c.i4_csf_a };
+                    for (int pb = 0; pb < 2; pb++) {
+                        if (fuse) {
+                            memset(dst_b[pb]->band_h, 0x5a, h_half * stride * sizeof(int32_t));
+                            memset(dst_b[pb]->band_v, 0x5a, h_half * stride * sizeof(int32_t));
+                            memset(dst_b[pb]->band_d, 0x5a, h_half * stride * sizeof(int32_t));
+                        } else {
+                            copy_band_i32(dst_b[pb]->band_h, src_b[pb]->band_h, h_half, stride);
+                            copy_band_i32(dst_b[pb]->band_v, src_b[pb]->band_v, h_half, stride);
+                            copy_band_i32(dst_b[pb]->band_d, src_b[pb]->band_d, h_half, stride);
+                        }
+                    }
+                }
                 if (checkasm_check_func(
                         get_i4_cm(checkasm_get_cpu_flags()),
-                        "i4_adm_cm_%dx%d_scale%d_aim%d", w, h, scale, aim))
+                        "i4_adm_cm_%dx%d_scale%d_aim%d_v%d", w, h, scale, aim, var))
                 {
                     const float ref = checkasm_call_ref(
                         &buf_c, w_half, h_half, stride, stride, scale,
@@ -1291,6 +1415,28 @@ static void check_adm_i4_cm(void)
                                     new);
                     }
 
+                    if (fuse) {
+                        /* the fused result must match the same kernel on stored csf arrays exactly */
+                        i4_adm_dwt_band_t *dst_b[2] = { &buf_a.i4_csf_f, &buf_a.i4_csf_a };
+                        i4_adm_dwt_band_t *src_b[2] = { &buf_c.i4_csf_f, &buf_c.i4_csf_a };
+                        for (int pb = 0; pb < 2; pb++) {
+                            copy_band_i32(dst_b[pb]->band_h, src_b[pb]->band_h, h_half, stride);
+                            copy_band_i32(dst_b[pb]->band_v, src_b[pb]->band_v, h_half, stride);
+                            copy_band_i32(dst_b[pb]->band_d, src_b[pb]->band_d, h_half, stride);
+                        }
+                        buf_a.csf_fused = false;
+                        const float unfused = get_i4_cm(checkasm_get_cpu_flags())(
+                            &buf_a, w_half, h_half, stride, stride, scale,
+                            DEFAULT_ADM_NORM_VIEW_DIST, DEFAULT_ADM_REF_DISPLAY_HEIGHT,
+                            DEFAULT_ADM_CSF_MODE, DEFAULT_ADM_CSF_SCALE,
+                            DEFAULT_ADM_CSF_DIAG_SCALE, DEFAULT_ADM_NOISE_WEIGHT, (bool) aim);
+                        buf_a.csf_fused = true;
+                        if (memcmp(&unfused, &new, sizeof(new)) != 0) {
+                            if (checkasm_fail())
+                                fprintf(stderr, "fused %.9g, unfused %.9g\n", new, unfused);
+                        }
+                    }
+
                     checkasm_bench_new(&buf_a, w_half, h_half, stride, stride,
                                         scale, DEFAULT_ADM_NORM_VIEW_DIST,
                                         DEFAULT_ADM_REF_DISPLAY_HEIGHT,
@@ -1300,6 +1446,7 @@ static void check_adm_i4_cm(void)
                                         DEFAULT_ADM_NOISE_WEIGHT, (bool) aim);
                 }
             }
+        }
         }
 
         adm_buffer_free(&buf_c);

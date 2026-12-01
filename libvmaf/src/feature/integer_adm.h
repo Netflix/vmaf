@@ -45,6 +45,7 @@ typedef struct AdmBuffer {
     void *buf_x_orig; // buffer for storing imgcoeff values along x.
     void *buf_y_orig; // buffer for storing imgcoeff values along y.
     int32_t *cm_scratch; // row buffers for the adm_cm threshold, sized from ind_size_x
+    bool csf_fused;      // csf_a/csf_f are not populated, adm_cm derives them from the decouple bands
     int *ind_y[4], *ind_x[4];
 
     adm_dwt_band_t ref_dwt2;

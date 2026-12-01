@@ -1640,6 +1640,63 @@ static inline void adm_cm_centre(int32_t *dst, int16_t *const ang[3], int16_t *c
     }
 }
 
+/* csf value of a decouple band: dst = round(rfactor * src) truncated to int16, as written by adm_csf */
+static inline __m512i adm_cm_csf_val(const int16_t *ptr, __mmask16 m, __m512i rfactor, __m512i add, __m128i shift)
+{
+    __m512i v = _mm512_mullo_epi32(adm_cm_load_i16(ptr, m), rfactor);
+    v = _mm512_sra_epi32(_mm512_add_epi32(v, add), shift);
+    return _mm512_srai_epi32(_mm512_slli_epi32(v, 16), 16);
+}
+
+/* filtered csf value: round(|csf| / 30) truncated to int16, as written by adm_csf */
+static inline __m512i adm_cm_csf_flt(__m512i csf)
+{
+    __m512i v = _mm512_mullo_epi32(_mm512_abs_epi32(csf), _mm512_set1_epi32(4369));
+    v = _mm512_srai_epi32(_mm512_add_epi32(v, _mm512_set1_epi32(2048)), 12);
+    return _mm512_srai_epi32(_mm512_slli_epi32(v, 16), 16);
+}
+
+/* adm_cm_row_sum() with the filtered csf values derived from the decouple bands instead of read back */
+static inline void adm_cm_row_sum_csf(int32_t *dst, int16_t *const dec[3], const uint16_t rfactor[3], int row,
+                                      int stride, int col0, int n)
+{
+    static const int32_t add_k[3] = { 16384, 16384, 65535 };
+    static const int shift_k[3] = { 15, 15, 17 };
+    for (int p = 0; p < n; p += 16) {
+        const __mmask16 m = adm_cm_tail_mask(n - p);
+        const size_t off = (size_t)row * stride + col0 + p;
+        __m512i sum = _mm512_setzero_si512();
+        for (int b = 0; b < 3; b++) {
+            const __m512i c = adm_cm_csf_val(dec[b] + off, m, _mm512_set1_epi32(rfactor[b]),
+                                             _mm512_set1_epi32(add_k[b]), _mm_cvtsi32_si128(shift_k[b]));
+            sum = _mm512_add_epi32(sum, adm_cm_csf_flt(c));
+        }
+        _mm512_storeu_si512((__m512i *)(dst + p), sum);
+    }
+}
+
+/* adm_cm_centre() with the csf values derived from the decouple bands instead of read back */
+static inline void adm_cm_centre_csf(int32_t *dst, int16_t *const dec[3], const uint16_t rfactor[3], int row,
+                                     int stride, int col0, int n)
+{
+    static const int32_t add_k[3] = { 16384, 16384, 65535 };
+    static const int shift_k[3] = { 15, 15, 17 };
+    const __m512i one_by_15 = _mm512_set1_epi32(ONE_BY_15);
+    const __m512i round = _mm512_set1_epi32(2048);
+    for (int p = 0; p < n; p += 16) {
+        const __mmask16 m = adm_cm_tail_mask(n - p);
+        const size_t off = (size_t)row * stride + col0 + p;
+        __m512i acc = _mm512_setzero_si512();
+        for (int b = 0; b < 3; b++) {
+            const __m512i c = adm_cm_csf_val(dec[b] + off, m, _mm512_set1_epi32(rfactor[b]),
+                                             _mm512_set1_epi32(add_k[b]), _mm_cvtsi32_si128(shift_k[b]));
+            const __m512i a = _mm512_srai_epi32(_mm512_add_epi32(_mm512_mullo_epi32(_mm512_abs_epi32(c), one_by_15), round), 12);
+            acc = _mm512_add_epi32(acc, _mm512_sub_epi32(a, adm_cm_csf_flt(c)));
+        }
+        _mm512_storeu_si512((__m512i *)(dst + p), acc);
+    }
+}
+
 float adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
                     double adm_norm_view_dist, int adm_ref_display_height,
                     int adm_csf_mode, double adm_csf_scale,
@@ -1649,13 +1706,16 @@ float adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stri
     adm_dwt_band_t *src;
     adm_dwt_band_t *csf_f;
     adm_dwt_band_t *csf_a;
+    const adm_dwt_band_t *csf_src; /* decouple band the csf values are derived from */
 
     if (measure_aim) {
         src = &buf->decouple_a;
+        csf_src = &buf->decouple_r;
         csf_f = &buf->csf_a;
         csf_a = &buf->csf_f;
     } else {
         src = &buf->decouple_r;
+        csf_src = &buf->decouple_a;
         csf_f = &buf->csf_f;
         csf_a = &buf->csf_a;
     }
@@ -1821,6 +1881,8 @@ float adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stri
 
     if ((left > 0) && (right <= (w - 1))) /* Completely within frame */
     {
+        const bool fused = buf->csf_fused;
+        int16_t *const csf_dec[3] = { csf_src->band_h, csf_src->band_v, csf_src->band_d };
         const int n_out = end_col - start_col;
         const int n_t = n_out + 2;
         const int n_tp = (n_t + 15) & ~15;
@@ -1830,8 +1892,13 @@ float adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stri
         if (n_out > 0 && end_row > start_row) {
             row_sum[0] = work; row_sum[1] = work + n_tp; row_sum[2] = work + 2 * n_tp;
             t_row = work + 3 * n_tp; c_row = work + 4 * n_tp;
-            adm_cm_row_sum(row_sum[0], flt_angles, start_row - 1, csf_a_stride, start_col - 1, n_t);
-            adm_cm_row_sum(row_sum[1], flt_angles, start_row, csf_a_stride, start_col - 1, n_t);
+            if (fused) {
+                adm_cm_row_sum_csf(row_sum[0], csf_dec, i_rfactor, start_row - 1, src_stride, start_col - 1, n_t);
+                adm_cm_row_sum_csf(row_sum[1], csf_dec, i_rfactor, start_row, src_stride, start_col - 1, n_t);
+            } else {
+                adm_cm_row_sum(row_sum[0], flt_angles, start_row - 1, csf_a_stride, start_col - 1, n_t);
+                adm_cm_row_sum(row_sum[1], flt_angles, start_row, csf_a_stride, start_col - 1, n_t);
+            }
         }
         end_col_mod14 = end_col;
         for (i = start_row; i < end_row; ++i) {
@@ -1843,14 +1910,20 @@ float adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stri
             accum_inner_d_lo_512 = accum_inner_d_hi_512 = _mm512_setzero_si512();
 
             /* rolling vertical sum: only the new row i + 1 is summed over the bands */
-            adm_cm_row_sum(row_sum[2], flt_angles, i + 1, csf_a_stride, start_col - 1, n_t);
+            if (fused)
+                adm_cm_row_sum_csf(row_sum[2], csf_dec, i_rfactor, i + 1, src_stride, start_col - 1, n_t);
+            else
+                adm_cm_row_sum(row_sum[2], flt_angles, i + 1, csf_a_stride, start_col - 1, n_t);
             for (int p = 0; p < n_t; p += 16) {
                 __m512i t = _mm512_add_epi32(_mm512_loadu_si512((const __m512i *)(row_sum[0] + p)),
                                              _mm512_loadu_si512((const __m512i *)(row_sum[1] + p)));
                 t = _mm512_add_epi32(t, _mm512_loadu_si512((const __m512i *)(row_sum[2] + p)));
                 _mm512_storeu_si512((__m512i *)(t_row + p), t);
             }
-            adm_cm_centre(c_row, angles, flt_angles, i, csf_a_stride, start_col, n_out);
+            if (fused)
+                adm_cm_centre_csf(c_row, csf_dec, i_rfactor, i, src_stride, start_col, n_out);
+            else
+                adm_cm_centre(c_row, angles, flt_angles, i, csf_a_stride, start_col, n_out);
 
             for (int q = 0; q < n_out; q += 16) {
                 const __mmask16 m = adm_cm_tail_mask(n_out - q);
@@ -2162,6 +2235,37 @@ static inline void i4_adm_cm_centre(int32_t *dst, int32_t *const ang[3], int32_t
     }
 }
 
+/* i4_adm_cm_row_sum() and i4_adm_cm_centre() with the csf values derived from the decouple bands
+ * instead of read back: sum_dst[p] is the band sum of the filtered csf, cen_dst[p] the band sum of
+ * round(|csf| / 15) - filtered csf, both for column col0 + p. cen_dst may be NULL. */
+static inline void i4_adm_cm_row_csf(int32_t *sum_dst, int32_t *cen_dst, int32_t *const dec[3],
+                                     const uint32_t rfactor[3], int32_t add_dst, int32_t add_flt, int row,
+                                     int stride, int col0, int n)
+{
+    const __m512i fix_one_by_30 = _mm512_set1_epi64(143165577);
+    const __m512i one_by_15 = _mm512_set1_epi64(I4_ONE_BY_15);
+    const __m512i add_d = _mm512_set1_epi64(add_dst);
+    const __m512i add_f = _mm512_set1_epi64(add_flt);
+    for (int p = 0; p < n; p += 8) {
+        const __mmask8 m = i4_adm_cm_tail_mask(n - p);
+        const size_t off = (size_t)row * stride + col0 + p;
+        __m256i sum = _mm256_setzero_si256();
+        __m256i cen = _mm256_setzero_si256();
+        for (int b = 0; b < 3; b++) {
+            const __m512i src = _mm512_cvtepi32_epi64(_mm256_maskz_loadu_epi32(m, dec[b] + off));
+            const __m512i v = _mm512_srai_epi64(_mm512_add_epi64(_mm512_mul_epi32(src, _mm512_set1_epi64(rfactor[b])), add_d), 28);
+            const __m512i a = _mm512_cvtepu32_epi64(_mm256_abs_epi32(_mm512_cvtepi64_epi32(v)));
+            const __m256i flt = _mm512_cvtepi64_epi32(_mm512_srli_epi64(_mm512_add_epi64(_mm512_mul_epu32(a, fix_one_by_30), add_f), 32));
+            const __m256i rnd = _mm512_cvtepi64_epi32(_mm512_srli_epi64(_mm512_add_epi64(_mm512_mul_epu32(a, one_by_15), add_f), 32));
+            sum = _mm256_add_epi32(sum, flt);
+            cen = _mm256_add_epi32(cen, _mm256_sub_epi32(rnd, flt));
+        }
+        _mm256_storeu_si256((__m256i *)(sum_dst + p), sum);
+        if (cen_dst)
+            _mm256_storeu_si256((__m256i *)(cen_dst + p), cen);
+    }
+}
+
 float i4_adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride, int scale,
                        double adm_norm_view_dist, int adm_ref_display_height,
                        int adm_csf_mode, double adm_csf_scale,
@@ -2171,13 +2275,16 @@ float i4_adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_s
     i4_adm_dwt_band_t *src;
     i4_adm_dwt_band_t *csf_f;
     i4_adm_dwt_band_t *csf_a;
+    const i4_adm_dwt_band_t *csf_src; /* decouple band the csf values are derived from */
 
     if (measure_aim) {
         src = &buf->i4_decouple_a;
+        csf_src = &buf->i4_decouple_r;
         csf_f = &buf->i4_csf_a;
         csf_a = &buf->i4_csf_f;
     } else {
         src = &buf->i4_decouple_r;
+        csf_src = &buf->i4_decouple_a;
         csf_f = &buf->i4_csf_f;
         csf_a = &buf->i4_csf_a;
     }
@@ -2330,12 +2437,22 @@ float i4_adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_s
         const int n_tp = (n_t + 15) & ~15;
         int32_t *work = buf->cm_scratch;
         int32_t *row_sum[3] = { NULL, NULL, NULL };
-        int32_t *t_row = NULL, *c_row = NULL;
+        int32_t *t_row = NULL, *c_row = NULL, *cen_next = NULL;
+        const bool fused = buf->csf_fused;
+        int32_t *const csf_dec[3] = { csf_src->band_h, csf_src->band_v, csf_src->band_d };
         if (n_out > 0 && end_row > start_row) {
             row_sum[0] = work; row_sum[1] = work + n_tp; row_sum[2] = work + 2 * n_tp;
-            t_row = work + 3 * n_tp; c_row = work + 4 * n_tp;
-            i4_adm_cm_row_sum(row_sum[0], flt_angles, start_row - 1, csf_a_stride, start_col - 1, n_t);
-            i4_adm_cm_row_sum(row_sum[1], flt_angles, start_row, csf_a_stride, start_col - 1, n_t);
+            t_row = work + 3 * n_tp; c_row = work + 4 * n_tp; cen_next = work + 5 * n_tp;
+            if (fused) {
+                i4_adm_cm_row_csf(row_sum[0], NULL, csf_dec, rfactor, add_bef_shift_dst[scale - 1],
+                                  add_bef_shift_flt[scale - 1], start_row - 1, src_stride, start_col - 1, n_t);
+                /* c_row holds the centre term of the current row, window aligned (column start_col - 1 first) */
+                i4_adm_cm_row_csf(row_sum[1], c_row, csf_dec, rfactor, add_bef_shift_dst[scale - 1],
+                                  add_bef_shift_flt[scale - 1], start_row, src_stride, start_col - 1, n_t);
+            } else {
+                i4_adm_cm_row_sum(row_sum[0], flt_angles, start_row - 1, csf_a_stride, start_col - 1, n_t);
+                i4_adm_cm_row_sum(row_sum[1], flt_angles, start_row, csf_a_stride, start_col - 1, n_t);
+            }
         }
         end_col_mod6 = end_col;
         for (i = start_row; i < end_row; ++i)
@@ -2349,15 +2466,21 @@ float i4_adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_s
             accum_inner_d_512 = _mm512_setzero_si512();
 
             /* rolling vertical sum: only the new row i + 1 is summed over the bands */
-            i4_adm_cm_row_sum(row_sum[2], flt_angles, i + 1, csf_a_stride, start_col - 1, n_t);
+            if (fused)
+                i4_adm_cm_row_csf(row_sum[2], cen_next, csf_dec, rfactor, add_bef_shift_dst[scale - 1],
+                                  add_bef_shift_flt[scale - 1], i + 1, src_stride, start_col - 1, n_t);
+            else
+                i4_adm_cm_row_sum(row_sum[2], flt_angles, i + 1, csf_a_stride, start_col - 1, n_t);
             for (int p = 0; p < n_t; p += 16) {
                 __m512i t = _mm512_add_epi32(_mm512_loadu_si512((const __m512i *)(row_sum[0] + p)),
                                              _mm512_loadu_si512((const __m512i *)(row_sum[1] + p)));
                 t = _mm512_add_epi32(t, _mm512_loadu_si512((const __m512i *)(row_sum[2] + p)));
                 _mm512_storeu_si512((__m512i *)(t_row + p), t);
             }
-            i4_adm_cm_centre(c_row, angles, flt_angles, i, csf_a_stride, start_col, n_out,
-                             add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
+            if (!fused)
+                i4_adm_cm_centre(c_row, angles, flt_angles, i, csf_a_stride, start_col, n_out,
+                                 add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
+            const int32_t *const c_ptr = fused ? c_row + 1 : c_row;
 
             const __m512i rfactor0 = _mm512_set1_epi64(rfactor[0]);
             const __m512i rfactor1 = _mm512_set1_epi64(rfactor[1]);
@@ -2378,7 +2501,7 @@ float i4_adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_s
                 __m256i thr_256 = _mm256_add_epi32(_mm256_loadu_si256((const __m256i *)(t_row + q)),
                                                    _mm256_loadu_si256((const __m256i *)(t_row + q + 1)));
                 thr_256 = _mm256_add_epi32(thr_256, _mm256_loadu_si256((const __m256i *)(t_row + q + 2)));
-                thr_256 = _mm256_add_epi32(thr_256, _mm256_loadu_si256((const __m256i *)(c_row + q)));
+                thr_256 = _mm256_add_epi32(thr_256, _mm256_loadu_si256((const __m256i *)(c_ptr + q)));
                 thr_512 = _mm512_cvtepi32_epi64(_mm256_maskz_mov_epi32(m, thr_256));
 
                 I4_ADM_CM_ACCUM_ROUND_avx512(xh_512, thr_512, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
@@ -2430,6 +2553,11 @@ float i4_adm_cm_avx512(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_s
             row_sum[0] = row_sum[1];
             row_sum[1] = row_sum[2];
             row_sum[2] = oldest;
+            if (fused) {
+                int32_t *cen_cur = c_row;
+                c_row = cen_next;
+                cen_next = cen_cur;
+            }
         }
     }
     else if ((left <= 0) && (right <= (w - 1))) /* Right border within frame, left outside */
