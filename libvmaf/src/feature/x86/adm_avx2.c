@@ -695,6 +695,11 @@ angle_flag = ((((float)ot_dp / 4096.0) >= 0.0f) && \
                     cos_1deg_sq * ((float)o_mag_sq / 4096.0) * ((float)t_mag_sq / 4096.0))); \
 } \
 
+static inline int64_t adm_madd_dot_s32(int32_t dp)
+{
+    return dp == INT32_MIN ? (int64_t)1 << 31 : dp;
+}
+
 void adm_decouple_avx2(AdmBuffer *buf, int w, int h, int stride,
                          double adm_enhn_gain_limit, int32_t* adm_div_lookup)
 {
@@ -743,14 +748,14 @@ void adm_decouple_avx2(AdmBuffer *buf, int w, int h, int stride,
             __m256i t_mag_sq_256 = _mm256_madd_epi16(th_tv, th_tv);
 
             int angle_flag_r[8];
-            calc_angle(_mm256_extract_epi32(ot_dp_256, 0), _mm256_extract_epi32(o_mag_sq_256, 0), _mm256_extract_epi32(t_mag_sq_256, 0), angle_flag_r[0]);
-            calc_angle(_mm256_extract_epi32(ot_dp_256, 1), _mm256_extract_epi32(o_mag_sq_256, 1), _mm256_extract_epi32(t_mag_sq_256, 1), angle_flag_r[1]);
-            calc_angle(_mm256_extract_epi32(ot_dp_256, 2), _mm256_extract_epi32(o_mag_sq_256, 2), _mm256_extract_epi32(t_mag_sq_256, 2), angle_flag_r[2]);
-            calc_angle(_mm256_extract_epi32(ot_dp_256, 3), _mm256_extract_epi32(o_mag_sq_256, 3), _mm256_extract_epi32(t_mag_sq_256, 3), angle_flag_r[3]);
-            calc_angle(_mm256_extract_epi32(ot_dp_256, 4), _mm256_extract_epi32(o_mag_sq_256, 4), _mm256_extract_epi32(t_mag_sq_256, 4), angle_flag_r[4]);
-            calc_angle(_mm256_extract_epi32(ot_dp_256, 5), _mm256_extract_epi32(o_mag_sq_256, 5), _mm256_extract_epi32(t_mag_sq_256, 5), angle_flag_r[5]);
-            calc_angle(_mm256_extract_epi32(ot_dp_256, 6), _mm256_extract_epi32(o_mag_sq_256, 6), _mm256_extract_epi32(t_mag_sq_256, 6), angle_flag_r[6]);
-            calc_angle(_mm256_extract_epi32(ot_dp_256, 7), _mm256_extract_epi32(o_mag_sq_256, 7), _mm256_extract_epi32(t_mag_sq_256, 7), angle_flag_r[7]);
+            calc_angle(adm_madd_dot_s32(_mm256_extract_epi32(ot_dp_256, 0)), ((uint32_t)_mm256_extract_epi32(o_mag_sq_256, 0)), ((uint32_t)_mm256_extract_epi32(t_mag_sq_256, 0)), angle_flag_r[0]);
+            calc_angle(adm_madd_dot_s32(_mm256_extract_epi32(ot_dp_256, 1)), ((uint32_t)_mm256_extract_epi32(o_mag_sq_256, 1)), ((uint32_t)_mm256_extract_epi32(t_mag_sq_256, 1)), angle_flag_r[1]);
+            calc_angle(adm_madd_dot_s32(_mm256_extract_epi32(ot_dp_256, 2)), ((uint32_t)_mm256_extract_epi32(o_mag_sq_256, 2)), ((uint32_t)_mm256_extract_epi32(t_mag_sq_256, 2)), angle_flag_r[2]);
+            calc_angle(adm_madd_dot_s32(_mm256_extract_epi32(ot_dp_256, 3)), ((uint32_t)_mm256_extract_epi32(o_mag_sq_256, 3)), ((uint32_t)_mm256_extract_epi32(t_mag_sq_256, 3)), angle_flag_r[3]);
+            calc_angle(adm_madd_dot_s32(_mm256_extract_epi32(ot_dp_256, 4)), ((uint32_t)_mm256_extract_epi32(o_mag_sq_256, 4)), ((uint32_t)_mm256_extract_epi32(t_mag_sq_256, 4)), angle_flag_r[4]);
+            calc_angle(adm_madd_dot_s32(_mm256_extract_epi32(ot_dp_256, 5)), ((uint32_t)_mm256_extract_epi32(o_mag_sq_256, 5)), ((uint32_t)_mm256_extract_epi32(t_mag_sq_256, 5)), angle_flag_r[5]);
+            calc_angle(adm_madd_dot_s32(_mm256_extract_epi32(ot_dp_256, 6)), ((uint32_t)_mm256_extract_epi32(o_mag_sq_256, 6)), ((uint32_t)_mm256_extract_epi32(t_mag_sq_256, 6)), angle_flag_r[6]);
+            calc_angle(adm_madd_dot_s32(_mm256_extract_epi32(ot_dp_256, 7)), ((uint32_t)_mm256_extract_epi32(o_mag_sq_256, 7)), ((uint32_t)_mm256_extract_epi32(t_mag_sq_256, 7)), angle_flag_r[7]);
 
             __m256i angle_flag = _mm256_mullo_epi32(_mm256_setr_epi32(angle_flag_r[0], angle_flag_r[1], angle_flag_r[2], angle_flag_r[3], angle_flag_r[4], angle_flag_r[5], angle_flag_r[6], angle_flag_r[7]), _mm256_set1_epi32(-1));
 

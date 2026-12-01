@@ -851,9 +851,11 @@ void adm_decouple_avx512(AdmBuffer *buf, int w, int h, int stride,
             __m512i ot_dp = _mm512_madd_epi16(oh_ov, th_tv);
             __m512i t_mag_sq = _mm512_madd_epi16(th_tv, th_tv);
 
-            __m512 ot_dp_ps = _mm512_mul_ps(inv_4096, _mm512_cvtepi32_ps(ot_dp));
-            __m512 o_mag_sq_ps = _mm512_mul_ps(inv_4096, _mm512_cvtepi32_ps(o_mag_sq));
-            __m512 t_mag_sq_ps = _mm512_mul_ps(inv_4096, _mm512_cvtepi32_ps(t_mag_sq));
+            __mmask16 ot_dp_wrap = _mm512_cmpeq_epi32_mask(ot_dp, _mm512_set1_epi32(INT32_MIN));
+            __m512 ot_dp_ps = _mm512_mul_ps(inv_4096,
+                _mm512_mask_cvtepu32_ps(_mm512_cvtepi32_ps(ot_dp), ot_dp_wrap, ot_dp));
+            __m512 o_mag_sq_ps = _mm512_mul_ps(inv_4096, _mm512_cvtepu32_ps(o_mag_sq));
+            __m512 t_mag_sq_ps = _mm512_mul_ps(inv_4096, _mm512_cvtepu32_ps(t_mag_sq));
 
             __mmask16 gt_0 = _mm512_cmp_ps_mask(ot_dp_ps, _mm512_setzero_ps(), 13);
             __m512d ot_dp_pd_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(ot_dp_ps));

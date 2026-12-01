@@ -453,7 +453,7 @@ static void check_adm_decouple(void)
         { 16, 16 },
         { 33, 21 }, { 65, 49 }, { 32, 20 }, { 64, 48 },
     };
-    const int patterns = 5;
+    const int patterns = 6;
 #if ARCH_AARCH64
     static const double gains[] = {
         1.0, 1.1, 1.5, 2.0, 3.0, DEFAULT_ADM_ENHN_GAIN_LIMIT,
@@ -494,6 +494,16 @@ static void check_adm_decouple(void)
             static const int16_t values[] = {
                 0, 1, -1, 2, -2, 32767, -32768, 16384, -16384, 4095, -4095
             };
+            static const int16_t wrap_cases[8][2][3] = {
+                { { -32768, -32768,  10000 }, { -20000, -10000,  20000 } },
+                { { -32768, -32768, -10000 }, { -32768, -32768, -20000 } },
+                { { -20000, -10000,  10000 }, { -32768, -32768,  20000 } },
+                { { -32768, -32768,  10000 }, {  32767,  32767,  20000 } },
+                { { -32768, -32768,  10000 }, { -32767, -32767,  20000 } },
+                { { -32768, -32767,  10000 }, { -20000, -10000,  20000 } },
+                { { -32767, -32767, -10000 }, { -32767, -32767, -20000 } },
+                { {  32767,  32767,  10000 }, {  32767,  32767,  20000 } },
+            };
             int16_t *ref[] = { buf_c.ref_dwt2.band_h, buf_c.ref_dwt2.band_v,
                                buf_c.ref_dwt2.band_d };
             int16_t *dis[] = { buf_c.dis_dwt2.band_h, buf_c.dis_dwt2.band_v,
@@ -505,6 +515,10 @@ static void check_adm_decouple(void)
                         if (pattern == 1) {
                             ref[band][off] = (int16_t) checkasm_rand_uint32();
                             dis[band][off] = ref[band][off] / 2;
+                        } else if (pattern == 5) {
+                            const int k = (row * 3 + col) % 8;
+                            ref[band][off] = wrap_cases[k][0][band];
+                            dis[band][off] = wrap_cases[k][1][band];
                         } else if (pattern == 4) {
                             ref[band][off] = band == 0 ? 8192 : band == 1 ? 0 : 7;
                             dis[band][off] = band == 0 ? 8192 :
