@@ -75,11 +75,30 @@ static char *test_ciede4()
     return NULL;
 }
 
+static char *test_get_lab_color_bt709()
+{
+    // Pure sRGB red as 8-bit limited-range BT.709 YCbCr, unrounded
+    const double y = 16. + 219. * 0.2126;
+    const double u = 128. + 224. * (-0.2126 / 1.8556);
+    const double v = 128. + 224. * 0.5;
+    const LABColor red = get_lab_color(y, u, v, 8);
+    mu_assert("L* of pure red should be about 53.2", fabs(red.l - 53.2) < 0.1);
+    mu_assert("a* of pure red should be about 80.1", fabs(red.a - 80.1) < 0.1);
+    mu_assert("b* of pure red should be about 67.2", fabs(red.b - 67.2) < 0.1);
+
+    // Greys are unaffected by the conversion
+    const LABColor grey = get_lab_color(16. + 219. * 0.5, 128., 128., 8);
+    mu_assert("grey should have no chroma", fabs(grey.a) < 1e-3 && fabs(grey.b) < 1e-3);
+
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_ciede);
     mu_run_test(test_ciede2);
     mu_run_test(test_ciede3);
     mu_run_test(test_ciede4);
+    mu_run_test(test_get_lab_color_bt709);
     return NULL;
 }
