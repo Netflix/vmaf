@@ -17,6 +17,7 @@
  */
 
 #include <math.h>
+#include <stdlib.h>
 
 #include "test.h"
 #include "feature/vif_tools.h"
@@ -300,11 +301,48 @@ static char *test_validate_kernelscale() {
     return NULL;
 }
 
+/* A box filter wider than the plane, run over a constant plane of ones: every
+ * output must be 1, which only holds if every tap reads inside the plane.
+ * Buffers have exactly w * h floats, so AddressSanitizer catches reads past
+ * either end. */
+static char *test_vif_filter1d_small_planes() {
+    const int fwidth = 17;
+    float f[17];
+    for (int k = 0; k < fwidth; k++)
+        f[k] = 1.0f / fwidth;
+
+    for (int h = 1; h <= 20; h++) {
+        for (int w = 1; w <= 20; w++) {
+            float *src = malloc(w * h * sizeof(float));
+            float *dst = malloc(w * h * sizeof(float));
+            float *tmp = malloc(w * h * sizeof(float));
+            for (int i = 0; i < w * h; i++)
+                src[i] = 1.0f;
+            const int stride = w * sizeof(float);
+
+            int ok = 1;
+            vif_filter1d_s(f, src, dst, tmp, w, h, stride, stride, fwidth);
+            for (int i = 0; i < w * h; i++)
+                ok &= fabsf(dst[i] - 1.0f) < 1e-5f;
+            vif_filter1d_sq_s(f, src, dst, tmp, w, h, stride, stride, fwidth);
+            for (int i = 0; i < w * h; i++)
+                ok &= fabsf(dst[i] - 1.0f) < 1e-5f;
+
+            free(src);
+            free(dst);
+            free(tmp);
+            mu_assert("vif filter read outside a small plane", ok);
+        }
+    }
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_vif_get_filter);
     mu_run_test(test_speed_get_antialias_filter);
     mu_run_test(test_validate_kernelscale);
+    mu_run_test(test_vif_filter1d_small_planes);
 
     return NULL;
 }
