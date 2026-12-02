@@ -311,6 +311,22 @@ void vif_statistic_s(const float *mu1, const float *mu2, const float *xx_filt, c
 	den[0] = accum_den;
 }
 
+/* Mirror index x into [0, n) (-1 -> 1, n -> n - 2). When the filter is wider
+ * than the plane, one reflection can still land outside it; the index is
+ * then clamped, so that small frames never read outside the plane. */
+static inline int vif_reflect(int x, int n)
+{
+    if (x < 0)
+        x = -x;
+    if (x >= n)
+        x = 2 * n - x - 2;
+    if (x < 0)
+        return 0;
+    if (x >= n)
+        return n - 1;
+    return x;
+}
+
 void vif_filter1d_s(const float *f, const float *src, float *dst, float *tmpbuf, int w, int h, int src_stride, int dst_stride, int fwidth)
 {
 
@@ -321,7 +337,8 @@ void vif_filter1d_s(const float *f, const float *src, float *dst, float *tmpbuf,
 
 #if ARCH_X86
     const unsigned flags = vmaf_get_cpu_flags();
-    if ((flags & VMAF_X86_CPU_FLAG_AVX2) && fwidth <= MAX_FWIDTH_AVX_CONV) {
+    if ((flags & VMAF_X86_CPU_FLAG_AVX2) && fwidth <= MAX_FWIDTH_AVX_CONV &&
+        w >= fwidth && h >= fwidth) {
         convolution_f32_avx_s(f, fwidth, src, dst, tmpbuf, w, h, src_px_stride, dst_px_stride);
         return;
     }
@@ -343,7 +360,7 @@ void vif_filter1d_s(const float *f, const float *src, float *dst, float *tmpbuf,
                 fcoeff = f[fi];
 
                 ii = i - fwidth / 2 + fi;
-                ii = ii < 0 ? -ii : (ii >= h ? 2 * h - ii - 2 : ii);
+                ii = vif_reflect(ii, h);
 
                 imgcoeff = src[ii * src_px_stride + j];
 
@@ -361,7 +378,7 @@ void vif_filter1d_s(const float *f, const float *src, float *dst, float *tmpbuf,
                 fcoeff = f[fj];
 
                 jj = j - fwidth / 2 + fj;
-                jj = jj < 0 ? -jj : (jj >= w ? 2 * w - jj - 2 : jj);
+                jj = vif_reflect(jj, w);
 
                 imgcoeff = tmp[jj];
 
@@ -389,7 +406,7 @@ void vif_filter1d_dec16_scalar_s(const float *f, const float *src, float *dst,
             float accum = 0;
             for (int fi = 0; fi < fwidth; fi++) {
                 int ii = i * 16 - fwidth / 2 + fi;
-                ii = ii < 0 ? -ii : (ii >= h ? 2 * h - ii - 2 : ii);
+                ii = vif_reflect(ii, h);
                 accum += f[fi] * src[ii * src_px_stride + j];
             }
             tmp[j] = accum;
@@ -399,7 +416,7 @@ void vif_filter1d_dec16_scalar_s(const float *f, const float *src, float *dst,
             float accum = 0;
             for (int fj = 0; fj < fwidth; fj++) {
                 int jj = j * 16 - fwidth / 2 + fj;
-                jj = jj < 0 ? -jj : (jj >= w ? 2 * w - jj - 2 : jj);
+                jj = vif_reflect(jj, w);
                 accum += f[fj] * tmp[jj];
             }
             dst[i * dst_px_stride + j] = accum;
@@ -413,7 +430,8 @@ void vif_filter1d_dec16_s(const float *f, const float *src, float *dst,
 {
 #if ARCH_X86
     const unsigned flags = vmaf_get_cpu_flags();
-    if ((flags & VMAF_X86_CPU_FLAG_AVX2) && fwidth <= MAX_FWIDTH_AVX_CONV) {
+    if ((flags & VMAF_X86_CPU_FLAG_AVX2) && fwidth <= MAX_FWIDTH_AVX_CONV &&
+        w >= fwidth && h >= fwidth) {
         convolution_f32_avx_dec16_s(f, fwidth, src, dst, tmp, w, h,
                                     src_stride / sizeof(float),
                                     dst_stride / sizeof(float));
@@ -438,7 +456,8 @@ void vif_filter1d_sq_s(const float *f, const float *src, float *dst, float *tmpb
 	
 #if ARCH_X86
     const unsigned flags = vmaf_get_cpu_flags();
-    if ((flags & VMAF_X86_CPU_FLAG_AVX2) && fwidth <= MAX_FWIDTH_AVX_CONV) {
+    if ((flags & VMAF_X86_CPU_FLAG_AVX2) && fwidth <= MAX_FWIDTH_AVX_CONV &&
+        w >= fwidth && h >= fwidth) {
         convolution_f32_avx_sq_s(f, fwidth, src, dst, tmpbuf, w, h, src_px_stride, dst_px_stride);
         return;
     }
@@ -460,7 +479,7 @@ void vif_filter1d_sq_s(const float *f, const float *src, float *dst, float *tmpb
 				fcoeff = f[fi];
 
 				ii = i - fwidth / 2 + fi;
-				ii = ii < 0 ? -ii : (ii >= h ? 2 * h - ii - 2 : ii);
+				ii = vif_reflect(ii, h);
 
 				imgcoeff = src[ii * src_px_stride + j];
 
@@ -478,7 +497,7 @@ void vif_filter1d_sq_s(const float *f, const float *src, float *dst, float *tmpb
 				fcoeff = f[fj];
 
 				jj = j - fwidth / 2 + fj;
-				jj = jj < 0 ? -jj : (jj >= w ? 2 * w - jj - 2 : jj);
+				jj = vif_reflect(jj, w);
 
 				imgcoeff = tmp[jj];
 
@@ -503,7 +522,8 @@ void vif_filter1d_xy_s(const float *f, const float *src1, const float *src2, flo
 
 #if ARCH_X86
     const unsigned flags = vmaf_get_cpu_flags();
-    if ((flags & VMAF_X86_CPU_FLAG_AVX2) && fwidth <= MAX_FWIDTH_AVX_CONV) {
+    if ((flags & VMAF_X86_CPU_FLAG_AVX2) && fwidth <= MAX_FWIDTH_AVX_CONV &&
+        w >= fwidth && h >= fwidth) {
         convolution_f32_avx_xy_s(f, fwidth, src1, src2, dst, tmpbuf, w, h, src1_px_stride, src2_px_stride, dst_px_stride);
         return;
     }
@@ -525,7 +545,7 @@ void vif_filter1d_xy_s(const float *f, const float *src1, const float *src2, flo
 				fcoeff = f[fi];
 
 				ii = i - fwidth / 2 + fi;
-				ii = ii < 0 ? -ii : (ii >= h ? 2 * h - ii - 2 : ii);
+				ii = vif_reflect(ii, h);
 
 				imgcoeff1 = src1[ii * src1_px_stride + j];
 				imgcoeff2 = src2[ii * src2_px_stride + j];
@@ -544,7 +564,7 @@ void vif_filter1d_xy_s(const float *f, const float *src1, const float *src2, flo
 				fcoeff = f[fj];
 
 				jj = j - fwidth / 2 + fj;
-				jj = jj < 0 ? -jj : (jj >= w ? 2 * w - jj - 2 : jj);
+				jj = vif_reflect(jj, w);
 
 				imgcoeff = tmp[jj];
 
