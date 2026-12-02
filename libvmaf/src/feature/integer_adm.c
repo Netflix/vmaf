@@ -724,90 +724,38 @@ dwt_quant_step(const struct dwt_model_params *params, int lambda, int theta,
     accum_inner += val; \
 }
 
+/* Mirror index x into [0, n). Index -1 reflects to 1 and index n to n - 1,
+ * as the DWT expects. Indices that a single reflection cannot bring into
+ * range only happen for planes narrower than the 4-tap filter (n < 3); they
+ * are clamped so that small frames never read outside the plane. */
+static inline int dwt2_reflect(int x, int n)
+{
+    if (x < 0)
+        x = -x;
+    if (x >= n)
+        x = 2 * n - x - 1;
+    if (x < 0)
+        return 0;
+    if (x >= n)
+        return n - 1;
+    return x;
+}
+
 void dwt2_src_indices_filt(int **src_ind_y, int **src_ind_x, int w, int h)
 {
-    int ind0, ind1, ind2, ind3;
-    const unsigned h_half = (h + 1) / 2;
-    const unsigned w_half = (w + 1) / 2;
-    unsigned i, j;
-    /* Vertical pass */
-    {   /* i : 0 */
-        src_ind_y[0][0] = 1;
-        src_ind_y[1][0] = 0;
-        src_ind_y[2][0] = 1;
-        src_ind_y[3][0] = 2;
-    }
-    for (i = 1; i < h_half - 2; ++i) { /* i : 1 to  h_half - 3*/
-        ind1 = 2 * i;
-        ind0 = ind1 - 1;
-        ind2 = ind1 + 1;
-        ind3 = ind1 + 2;
-        src_ind_y[0][i] = ind0;
-        src_ind_y[1][i] = ind1;
-        src_ind_y[2][i] = ind2;
-        src_ind_y[3][i] = ind3;
-    }
-    for (i = h_half - 2; i < h_half; ++i) { /* i : h_half - 3 to  h_half */
-        ind1 = 2 * i;
-        ind0 = ind1 - 1;
-        ind2 = ind1 + 1;
-        ind3 = ind1 + 2;
-        if (ind0 >= h) {
-            ind0 = (2 * h - ind0 - 1);
-        }
-        if (ind1 >= h) {
-            ind1 = (2 * h - ind1 - 1);
-        }
-        if (ind2 >= h) {
-            ind2 = (2 * h - ind2 - 1);
-        }
-        if (ind3 >= h) {
-            ind3 = (2 * h - ind3 - 1);
-        }
-        src_ind_y[0][i] = ind0;
-        src_ind_y[1][i] = ind1;
-        src_ind_y[2][i] = ind2;
-        src_ind_y[3][i] = ind3;
+    const int h_half = (h + 1) / 2;
+    const int w_half = (w + 1) / 2;
+
+    /* Vertical pass: source rows 2 * i - 1 .. 2 * i + 2 */
+    for (int i = 0; i < h_half; ++i) {
+        for (int k = 0; k < 4; ++k)
+            src_ind_y[k][i] = dwt2_reflect(2 * i - 1 + k, h);
     }
 
-    /* Horizontal pass */
-    {   /* j : 0 */
-        src_ind_x[0][0] = 1;
-        src_ind_x[1][0] = 0;
-        src_ind_x[2][0] = 1;
-        src_ind_x[3][0] = 2;
-    }
-    for (j = 1; j < w_half - 2; ++j) { /* j : 1 to  w_half - 3 */
-        ind1 = 2 * j;
-        ind0 = ind1 - 1;
-        ind2 = ind1 + 1;
-        ind3 = ind1 + 2;
-        src_ind_x[0][j] = ind0;
-        src_ind_x[1][j] = ind1;
-        src_ind_x[2][j] = ind2;
-        src_ind_x[3][j] = ind3;
-    }
-    for (j = w_half - 2; j < w_half; ++j) { /* j : w_half - 3 to  w_half */
-        ind1 = 2 * j;
-        ind0 = ind1 - 1;
-        ind2 = ind1 + 1;
-        ind3 = ind1 + 2;
-        if (ind0 >= w) {
-            ind0 = (2 * w - ind0 - 1);
-        }
-        if (ind1 >= w) {
-            ind1 = (2 * w - ind1 - 1);
-        }
-        if (ind2 >= w) {
-            ind2 = (2 * w - ind2 - 1);
-        }
-        if (ind3 >= w) {
-            ind3 = (2 * w - ind3 - 1);
-        }
-        src_ind_x[0][j] = ind0;
-        src_ind_x[1][j] = ind1;
-        src_ind_x[2][j] = ind2;
-        src_ind_x[3][j] = ind3;
+    /* Horizontal pass: source columns 2 * j - 1 .. 2 * j + 2 */
+    for (int j = 0; j < w_half; ++j) {
+        for (int k = 0; k < 4; ++k)
+            src_ind_x[k][j] = dwt2_reflect(2 * j - 1 + k, w);
     }
 }
 
