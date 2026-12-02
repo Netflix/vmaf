@@ -731,7 +731,7 @@ static int y4m_input_open_impl(y4m_input *_y4m,FILE *_fin){
   return 0;
 }
 
-static y4m_input *y4m_input_open(FILE *_fin){
+static void *y4m_input_open(FILE *_fin){
   y4m_input *y4m = (y4m_input *) malloc(sizeof(*y4m));
   if(y4m==NULL){
     fprintf(stderr,"Could not allocate y4m reader state.\n");
@@ -745,7 +745,8 @@ static y4m_input *y4m_input_open(FILE *_fin){
   return y4m;
 }
 
-static void y4m_input_get_info(y4m_input *_y4m,video_input_info *_info){
+static void y4m_input_get_info(void *_ctx,video_input_info *_info){
+  y4m_input *_y4m=(y4m_input *)_ctx;
   _info->frame_w=_y4m->frame_w;
   _info->frame_h=_y4m->frame_h;
   _info->pic_w=_y4m->pic_w;
@@ -761,8 +762,9 @@ static void y4m_input_get_info(y4m_input *_y4m,video_input_info *_info){
   _info->depth=_y4m->depth;
 }
 
-static int y4m_input_fetch_frame(y4m_input *_y4m,FILE *_fin,
+static int y4m_input_fetch_frame(void *_ctx,FILE *_fin,
  video_input_ycbcr _ycbcr,char _tag[5]){
+  y4m_input *_y4m=(y4m_input *)_ctx;
   char frame[6];
   int  pic_sz;
   int  frame_c_w;
@@ -825,12 +827,14 @@ static int y4m_input_fetch_frame(y4m_input *_y4m,FILE *_fin,
   return 1;
 }
 
-static void y4m_input_close(y4m_input *_y4m){
+static void y4m_input_close(void *_ctx){
+  y4m_input *_y4m=(y4m_input *)_ctx;
   free(_y4m->dst_buf);
   free(_y4m->aux_buf);
 }
 
-static int y4m_fetch_into_vmaf_picture(y4m_input *_y4m, FILE *_fin, VmafPicture *pic) {
+static int y4m_fetch_into_vmaf_picture(void *_ctx, FILE *_fin, VmafPicture *pic) {
+  y4m_input *_y4m = (y4m_input *)_ctx;
   if (_y4m->convert != y4m_convert_null) {
     fprintf(stderr, "y4m format requires conversion; direct read not supported.\n");
     return -1;
@@ -884,10 +888,10 @@ static int y4m_fetch_into_vmaf_picture(y4m_input *_y4m, FILE *_fin, VmafPicture 
 }
 
 OC_EXTERN const video_input_vtbl Y4M_INPUT_VTBL={
-  (raw_input_open_func)NULL,
-  (video_input_open_func)y4m_input_open,
-  (video_input_get_info_func)y4m_input_get_info,
-  (video_input_fetch_frame_func)y4m_input_fetch_frame,
-  (video_input_close_func)y4m_input_close,
-  (video_input_fetch_into_vmaf_picture_func)y4m_fetch_into_vmaf_picture
+  NULL,
+  y4m_input_open,
+  y4m_input_get_info,
+  y4m_input_fetch_frame,
+  y4m_input_close,
+  y4m_fetch_into_vmaf_picture
 };
