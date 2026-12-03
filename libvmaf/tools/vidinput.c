@@ -26,8 +26,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.*/
 #include <stdlib.h>
 #include <string.h>
 
-extern video_input_vtbl Y4M_INPUT_VTBL;
-extern video_input_vtbl YUV_INPUT_VTBL;
+extern const video_input_vtbl Y4M_INPUT_VTBL;
+extern const video_input_vtbl YUV_INPUT_VTBL;
 
 int raw_input_open(video_input *_vid,FILE *_fin,
                    unsigned width, unsigned height,
