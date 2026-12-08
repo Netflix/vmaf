@@ -314,8 +314,10 @@ int vmaf_feature_collector_append(VmafFeatureCollector *feature_collector,
     pthread_mutex_lock(&(feature_collector->lock));
     int err = 0;
 
-    if (!feature_collector->timer.begin)
+    if (!feature_collector->timer.started) {
         feature_collector->timer.begin = clock();
+        feature_collector->timer.started = true;
+    }
 
     FeatureVector *feature_vector =
         find_feature_vector(feature_collector, feature_name);

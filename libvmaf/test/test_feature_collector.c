@@ -241,10 +241,36 @@ static char *test_feature_collector_init_append_get_and_destroy()
     return NULL;
 }
 
+static char *test_feature_collector_timer_begin_stamped_once()
+{
+    int err;
+
+    VmafFeatureCollector *feature_collector;
+    err = vmaf_feature_collector_init(&feature_collector);
+    mu_assert("problem during vmaf_feature_collector_init", !err);
+    err = vmaf_feature_collector_append(feature_collector, "feature0", 60., 0);
+    mu_assert("problem during vmaf_feature_collector_append", !err);
+    // clock() may return 0 on the first call (Windows counts wall time from
+    // process start in milliseconds); a later append must not restart the timer.
+    feature_collector->timer.begin = 0;
+    // Wait until clock() has moved off 0, so that a second stamp would show.
+    for (unsigned i = 0; clock() == 0 && i < 100000000u; i++)
+        continue;
+    mu_assert("clock() did not advance", clock() != 0);
+    err = vmaf_feature_collector_append(feature_collector, "feature0", 60., 1);
+    mu_assert("problem during vmaf_feature_collector_append", !err);
+    mu_assert("timer.begin was stamped again by a later append",
+              feature_collector->timer.begin == 0);
+
+    vmaf_feature_collector_destroy(feature_collector);
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_feature_vector_init_append_and_destroy);
     mu_run_test(test_feature_collector_init_append_get_and_destroy);
+    mu_run_test(test_feature_collector_timer_begin_stamped_once);
     mu_run_test(test_aggregate_vector_init_append_and_destroy);
     mu_run_test(test_model_mount);
     mu_run_test(test_model_unmount);
