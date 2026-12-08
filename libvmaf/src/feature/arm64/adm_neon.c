@@ -459,8 +459,8 @@ float adm_cm_neon(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
         i_rfactor[2] = (uint16_t) (rfactor1[2] * pow2_23);
     }
 
-    const int shift_hv = (int)ceil(log2(w) - 4);
-    const int shift_d = (int)ceil(log2(w) - 3);
+    const int shift_hv = (int)adm_cm_cube_shift(w, 4);
+    const int shift_d = (int)adm_cm_cube_shift(w, 3);
     const int shift_inner = (int)ceil(log2(h));
     const int64_t round_inner = (uint32_t)pow(2, shift_inner - 1);
     const int32x4_t lanes = { 0, 1, 2, 3 };

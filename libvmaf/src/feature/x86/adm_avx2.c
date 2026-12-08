@@ -2017,17 +2017,17 @@ float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride
     const int32_t add_shift_xvsq = 268435456;
     const int32_t add_shift_xdsq = 536870912;
 
-    const uint32_t shift_xhcub = (uint32_t)ceil(log2(w) - 4);
-    const uint32_t add_shift_xhcub = (uint32_t)pow(2, (shift_xhcub - 1));
+    const uint32_t shift_xhcub = adm_cm_cube_shift(w, 4);
+    const uint32_t add_shift_xhcub = adm_cm_round_term(shift_xhcub);
 
-    const uint32_t shift_xvcub = (uint32_t)ceil(log2(w) - 4);
-    const uint32_t add_shift_xvcub = (uint32_t)pow(2, (shift_xvcub - 1));
+    const uint32_t shift_xvcub = adm_cm_cube_shift(w, 4);
+    const uint32_t add_shift_xvcub = adm_cm_round_term(shift_xvcub);
 
-    const uint32_t shift_xdcub = (uint32_t)ceil(log2(w) - 3);
-    const uint32_t add_shift_xdcub = (uint32_t)pow(2, (shift_xdcub - 1));
+    const uint32_t shift_xdcub = adm_cm_cube_shift(w, 3);
+    const uint32_t add_shift_xdcub = adm_cm_round_term(shift_xdcub);
 
     const uint32_t shift_inner_accum = (uint32_t)ceil(log2(h));
-    const uint32_t add_shift_inner_accum = (uint32_t)pow(2, (shift_inner_accum - 1));
+    const uint32_t add_shift_inner_accum = adm_cm_round_term(shift_inner_accum);
 
     const int32_t shift_xhsub = 10;
     const int32_t shift_xvsub = 10;
