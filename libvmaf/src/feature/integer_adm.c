@@ -935,15 +935,6 @@ void adm_decouple(AdmBuffer *buf, int w, int h, int stride,
     }
 }
 
-static inline uint16_t get_best15_from32(uint32_t temp, int *x)
-{
-    int k = __builtin_clz(temp);    //built in for intel
-    k = 17 - k;
-    temp = (temp + (1 << (k - 1))) >> k;
-    *x = k;
-    return temp;
-}
-
 void adm_decouple_s123(AdmBuffer *buf, int w, int h, int stride,
                               double adm_enhn_gain_limit,
                               int32_t *adm_div_lookup)
@@ -1045,9 +1036,9 @@ void adm_decouple_s123(AdmBuffer *buf, int w, int h, int stride,
             int8_t kv_sign = (ov < 0 ? -1 : 1);
             int8_t kd_sign = (od < 0 ? -1 : 1);
 
-            uint16_t kh_msb = (abs_oh < (32768) ? abs_oh : get_best15_from32(abs_oh, &kh_shift));
-            uint16_t kv_msb = (abs_ov < (32768) ? abs_ov : get_best15_from32(abs_ov, &kv_shift));
-            uint16_t kd_msb = (abs_od < (32768) ? abs_od : get_best15_from32(abs_od, &kd_shift));
+            uint16_t kh_msb = (abs_oh < (32768) ? abs_oh : adm_best15_from32(abs_oh, &kh_shift));
+            uint16_t kv_msb = (abs_ov < (32768) ? abs_ov : adm_best15_from32(abs_ov, &kv_shift));
+            uint16_t kd_msb = (abs_od < (32768) ? abs_od : adm_best15_from32(abs_od, &kd_shift));
 
             int64_t tmp_kh = (oh == 0) ? 32768 : (((int64_t)adm_div_lookup[kh_msb + 32768] * th)*(kh_sign) +
                 (1 << (14 + kh_shift))) >> (15 + kh_shift);

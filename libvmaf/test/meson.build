@@ -164,6 +164,13 @@ test_barten_csf = executable('test_barten_csf',
     dependencies : math_lib,
 )
 
+test_adm_best15 = executable('test_adm_best15',
+    ['test.c', 'test_adm_best15.c'],
+    include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
+    link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+    dependencies : math_lib,
+)
+
 test_conversion_policy = executable('test_conversion_policy',
     ['test.c', 'test_conversion_policy.c', '../src/conversion_policy.c', '../src/log.c'],
     include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
@@ -259,6 +266,7 @@ test('test_framesync', test_framesync)
 test('test_propagate_metadata', test_propagate_metadata)
 test('test_adm_csf', test_adm_csf)
 test('test_barten_csf', test_barten_csf)
+test('test_adm_best15', test_adm_best15)
 test('test_motion_blend', test_motion_blend)
 test('test_conversion_policy', test_conversion_policy)
 
