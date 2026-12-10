@@ -96,10 +96,10 @@ def calculate_bd_rate(
     # Integration interval. This metric only works on the area that's
     # overlapping. Extrapolation of these things is sketchy so we avoid.
     min_int = max(min(metric1), min(metric2))
-    if min_metric:
+    if min_metric is not None:
         min_int = max(min_int, min_metric)
     max_int = min(max(metric1), max(metric2))
-    if max_metric:
+    if max_metric is not None:
         max_int = min(max_int, max_metric)
 
     # No overlap means no sensible metric possible.
