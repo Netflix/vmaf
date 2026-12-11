@@ -49,7 +49,7 @@ __global__ void adm_decouple_kernel(AdmBufferCuda buf, int top, int bottom,
     int i = top + blockIdx.y * blockDim.y + threadIdx.y;
     int j = left + blockIdx.x * blockDim.x + threadIdx.x;
     if (i < bottom && j < right) {
-        int32_t ot_dp, o_mag_sq, t_mag_sq;
+        int64_t ot_dp, o_mag_sq, t_mag_sq;
 
         int16_t oh = ref->band_h[i * stride + j];
         int16_t ov = ref->band_v[i * stride + j];
@@ -59,12 +59,12 @@ __global__ void adm_decouple_kernel(AdmBufferCuda buf, int top, int bottom,
         int16_t td = dis->band_d[i * stride + j];
         int32_t rst_h, rst_v, rst_d;
 
-        // the result of 2*int16_t needs 31 bits.
-        // adding two 31 bit values results in 32 bits.
-        // thus there is no need for 64-bit math.
-        ot_dp = (int32_t)oh * th + (int32_t)ov * tv;
-        o_mag_sq = (int32_t)oh * oh + (int32_t)ov * ov;
-        t_mag_sq = (int32_t)th * th + (int32_t)tv * tv;
+        // -32768 * -32768 is 2^30, so adding two int16_t products reaches 2^31
+        // and overflows int32_t (the scale 0 DWT bounds |h|, |v| <= 27411, so
+        // no accepted input reaches -32768).
+        ot_dp = (int64_t)oh * th + (int64_t)ov * tv;
+        o_mag_sq = (int64_t)oh * oh + (int64_t)ov * ov;
+        t_mag_sq = (int64_t)th * th + (int64_t)tv * tv;
 
         int angle_flag =
             (ot_dp >= 0) &&
