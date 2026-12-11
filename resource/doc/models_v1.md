@@ -72,7 +72,7 @@ If a model declares a `conversion_target` and the inputs do not fully specify th
 
 The colorimetry flags and `VmafPicture.color` only take effect with a model that declares a `conversion_target`. If you select an SDR model for HDR inputs, no conversion is applied and no warning is shown, so the SDR model scores the HDR pictures as if they were SDR and the result is not meaningful. Use an HDR model for HDR content.
 
-HDR models also declare `resolution.display` (`1080` or `2160`), the display resolution they score at. Both pictures are scaled so their short side equals it: a 3840x2160 input on a 1080 model is scored at 1920x1080, and a 1280x720 input on a 2160 model at 3840x2160. Portrait sources keep their orientation (720x1280 on a 1080 model is scored at 1080x1920). A source whose aspect ratio is wider than 4:1 is rejected. The reference and distorted videos must be the same size, and models in one run must share the same `resolution.display`.
+HDR models also declare `resolution.display` (`1080` or `2160`), the display resolution they score at. Both pictures are scaled so their short side equals it: a 3840x2160 input on a 1080 model is scored at 1920x1080, and a 1280x720 input on a 2160 model at 3840x2160. Portrait sources keep their orientation (720x1280 on a 1080 model is scored at 1080x1920). A source whose aspect ratio is wider than 4:1 is rejected. The reference and distorted videos may have different sizes (for example a 3840x2160 reference and a 2560x1440 distorted video on a 2160 model), as long as they have the same orientation and aspect ratio. Models in one run must share the same `resolution.display`.
 
 The conversion is done with [zimg](https://github.com/sekrit-twc/zimg), so `libvmaf` must be built with `-Denable_zimg=true`.
 
