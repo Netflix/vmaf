@@ -140,22 +140,31 @@ static void check_vif_statistic_8(void)
         log_generate(s.log2_table);
         s.vif_enhn_gain_limit = DEFAULT_VIF_ENHN_GAIN_LIMIT;
 
-        uint8_t *ref = s.buf.ref, *dis = s.buf.dis;
-        for (unsigned r = 0; r < h; r++)
-            for (unsigned c = 0; c < w; c++) {
-                ref[r * s.buf.stride + c] = (uint8_t) checkasm_rand_uint32();
-                dis[r * s.buf.stride + c] = (uint8_t) checkasm_rand_uint32();
+        for (int flat = 0; flat < 2; flat++) {
+            uint8_t *ref = s.buf.ref, *dis = s.buf.dis;
+            for (unsigned r = 0; r < h; r++)
+                for (unsigned c = 0; c < w; c++) {
+                    const uint32_t rv = checkasm_rand_uint32();
+                    const uint32_t dv = checkasm_rand_uint32();
+                    /* In an almost flat dis, the rounding of the means makes
+                     * some variances negative: they count as 0. */
+                    ref[r * s.buf.stride + c] =
+                        (uint8_t) (flat ? 128 + rv % 2 : rv);
+                    dis[r * s.buf.stride + c] =
+                        (uint8_t) (flat ? 200 + (dv % 64 == 0) : dv);
+                }
+            pad_top_and_bottom(s.buf, h, vif_filter1d_width[0]);
+
+            float num_c = 0, den_c = 0, num_a = 0, den_a = 0;
+            checkasm_call_ref(&s, &num_c, &den_c, w, h);
+            checkasm_call_new(&s, &num_a, &den_a, w, h);
+
+            if (num_c != num_a || den_c != den_a) {
+                if (checkasm_fail())
+                    fprintf(stderr,
+                            "%ux%u flat=%d: expected {%f,%f}, got {%f,%f}\n",
+                            w, h, flat, num_c, den_c, num_a, den_a);
             }
-        pad_top_and_bottom(s.buf, h, vif_filter1d_width[0]);
-
-        float num_c = 0, den_c = 0, num_a = 0, den_a = 0;
-        checkasm_call_ref(&s, &num_c, &den_c, w, h);
-        checkasm_call_new(&s, &num_a, &den_a, w, h);
-
-        if (num_c != num_a || den_c != den_a) {
-            if (checkasm_fail())
-                fprintf(stderr, "%ux%u: expected {%f,%f}, got {%f,%f}\n", w,
-                        h, num_c, den_c, num_a, den_a);
         }
 
         vif_buffer_free(&s.buf);
