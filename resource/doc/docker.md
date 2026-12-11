@@ -58,10 +58,12 @@ docker run --gpus all  -e NVIDIA_DRIVER_CAPABILITIES=compute,video -v $(pwd):/fi
 docker run --gpus all  -e NVIDIA_DRIVER_CAPABILITIES=compute,video -v $(pwd):/files ffmpeg_vmaf \
     -hwaccel cuda -hwaccel_output_format cuda -i /files/Beauty_3840x2160_120fps_420_8bit_HEVC_RAW.hevc \
     -hwaccel cuda -hwaccel_output_format cuda -i /files/dist.mp4 \
-    -filter_complex "[0:v]scale_cuda=format=yuv420p[ref];[1:v]scale_cuda=format=yuv420p[dist];[ref][dist]libvmaf_cuda" \
+    -filter_complex "[0:v]scale_cuda=format=yuv420p[ref];[1:v]scale_cuda=format=yuv420p[dist];[dist][ref]libvmaf_cuda" \
     -f null -
 ```
 
 As you see for 420 video format we will have to convert from NV12 to 420 as seen above using `scale_cuda`. For other formats like yuv444p or yuv422p you can directly use the input from the decoder without conversion.
-`-filter_complex [0:v][1:v]libvmaf_cuda`
+`-filter_complex [1:v][0:v]libvmaf_cuda`
+
+Note that `libvmaf_cuda`, like `libvmaf`, takes the distorted video as its first input and the reference as its second.
  
