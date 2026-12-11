@@ -199,8 +199,16 @@ if float_enabled
         dependencies : math_lib,
     )
 
+    test_adm_decouple_division = executable('test_adm_decouple_division',
+        ['test.c', 'test_adm_decouple_division.c'],
+        include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
+        link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+        dependencies : math_lib,
+    )
+
     test('test_vif_tools', test_vif_tools)
     test('test_speed_chroma', test_speed_chroma)
+    test('test_adm_decouple_division', test_adm_decouple_division)
 endif
 
 if get_option('enable_cuda')
