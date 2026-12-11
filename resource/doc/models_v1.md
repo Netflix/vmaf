@@ -76,7 +76,20 @@ HDR models also declare `resolution.display` (`1080` or `2160`), the display res
 
 The conversion is done with [zimg](https://github.com/sekrit-twc/zimg), so `libvmaf` must be built with `-Denable_zimg=true`.
 
-Example invocation for a pair of HDR10 videos:
+Example invocation for a pair of 1920x1080 HDR10 videos using the default 1080p 3H model:
+
+```shell script
+./build/tools/vmaf \
+    --reference ref.yuv \
+    --distorted dis.yuv \
+    --width 1920 --height 1080 --pixel_format 420 --bitdepth 10 \
+    --color_range_ref limited --color_primaries_ref bt2020 --color_trc_ref pq --color_matrix_ref bt2020nc \
+    --color_range_dist limited --color_primaries_dist bt2020 --color_trc_dist pq --color_matrix_dist bt2020nc \
+    --model path=model/hdr_vmaf_v1.1.8/hdr_vmaf_v1.1.8_3d0h.json \
+    --output output.xml
+```
+
+For a pair of 3840x2160 HDR10 videos, use the 4K@1.5H model to score at 2160p:
 
 ```shell script
 ./build/tools/vmaf \
@@ -85,9 +98,57 @@ Example invocation for a pair of HDR10 videos:
     --width 3840 --height 2160 --pixel_format 420 --bitdepth 10 \
     --color_range_ref limited --color_primaries_ref bt2020 --color_trc_ref pq --color_matrix_ref bt2020nc \
     --color_range_dist limited --color_primaries_dist bt2020 --color_trc_dist pq --color_matrix_dist bt2020nc \
-    --model path=model/hdr_vmaf_v1.1.8/hdr_vmaf_v1.1.8_3d0h.json \
-    --output output.xml
+    --model path=model/hdr_vmaf_v1.1.8/hdr_vmaf_v1.1.8_1d5h_2160.json \
+    --output hdr_vmaf_4k_1d5h.xml
 ```
+
+### PSNR and SSIM on HDR content
+
+Select an HDR model and add the `psnr` or `float_ssim` feature to compute
+PSNR or SSIM alongside HDR-VMAF. The model's `conversion_target` also
+applies to these features. The input colorimetry flags describe the source
+pictures; libvmaf converts them to 16-bit PQ/BT.2020 ICtCp internally.
+
+For a pair of 3840x2160, 10-bit HDR10 raw Y'Cb'Cr' videos (BT.2020 primaries,
+PQ transfer function), the following commands score at 2160p using the HDR
+4K@3H model.
+
+PSNR:
+
+```shell script
+./build/tools/vmaf \
+    --reference ref.yuv \
+    --distorted dis.yuv \
+    --width 3840 --height 2160 --pixel_format 420 --bitdepth 10 \
+    --color_range_ref limited --color_primaries_ref bt2020 --color_trc_ref pq --color_matrix_ref bt2020nc \
+    --color_range_dist limited --color_primaries_dist bt2020 --color_trc_dist pq --color_matrix_dist bt2020nc \
+    --model path=model/hdr_vmaf_v1.1.8/hdr_vmaf_v1.1.8_3d0h_2160.json \
+    --feature psnr \
+    --json --output hdr_psnr.json
+```
+
+SSIM:
+
+```shell script
+./build/tools/vmaf \
+    --reference ref.yuv \
+    --distorted dis.yuv \
+    --width 3840 --height 2160 --pixel_format 420 --bitdepth 10 \
+    --color_range_ref limited --color_primaries_ref bt2020 --color_trc_ref pq --color_matrix_ref bt2020nc \
+    --color_range_dist limited --color_primaries_dist bt2020 --color_trc_dist pq --color_matrix_dist bt2020nc \
+    --model path=model/hdr_vmaf_v1.1.8/hdr_vmaf_v1.1.8_3d0h_2160.json \
+    --feature float_ssim \
+    --json --output hdr_ssim.json
+```
+
+In the JSON output, `pooled_metrics.psnr_y.mean` is the mean per-frame PSNR
+in dB on the ICtCp intensity (I) channel, and
+`pooled_metrics.float_ssim.mean` is the mean per-frame SSIM on that channel
+(identical inputs score 1). The PSNR chroma outputs `psnr_cb` and `psnr_cr`
+refer to Ct and Cp, respectively; `float_ssim` scores only I. To compute
+both metrics in one run, specify `--feature psnr --feature float_ssim`.
+The inputs must be temporally aligned. Selecting an SDR model does not
+perform the HDR conversion described above.
 
 ### Sample subjective dataset results
 
