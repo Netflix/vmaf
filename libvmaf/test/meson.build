@@ -308,3 +308,35 @@ test_read_pictures_convert = executable('test_read_pictures_convert',
     link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
 )
 test('test_read_pictures_convert', test_read_pictures_convert)
+
+# adm_dwt2_16_avx2/avx512 built again with a shift sanitizer that aborts, so
+# a left shift of a negative filter tap fails this test in any build.
+sanitize_shift_args = ['-fsanitize=shift', '-fno-sanitize-recover=shift']
+if is_variable('avx2_cflags') and cc.get_argument_syntax() != 'msvc' and \
+        cc.has_multi_arguments(sanitize_shift_args)
+    test_adm_dwt2_16_shift_libs = [static_library('test_adm_dwt2_16_shift_avx2',
+        '../src/feature/x86/adm_avx2.c',
+        include_directories : vmaf_base_include,
+        c_args : avx2_cflags + vmaf_cflags_common + sanitize_shift_args,
+        dependencies : [builtin_clz_dependency],
+    )]
+    test_adm_dwt2_16_shift_args = []
+    if is_variable('x86_avx512_static_lib')
+        test_adm_dwt2_16_shift_libs += static_library('test_adm_dwt2_16_shift_avx512',
+            '../src/feature/x86/adm_avx512.c',
+            include_directories : vmaf_base_include,
+            c_args : avx512_cflags + vmaf_cflags_common + sanitize_shift_args,
+            dependencies : [builtin_clz_dependency],
+        )
+        test_adm_dwt2_16_shift_args += '-DTEST_ADM_DWT2_16_AVX512=1'
+    endif
+    test_adm_dwt2_16_shift = executable('test_adm_dwt2_16_shift',
+        ['test.c', 'test_adm_dwt2_16_shift.c'],
+        include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
+        c_args : test_adm_dwt2_16_shift_args + sanitize_shift_args,
+        link_with : test_adm_dwt2_16_shift_libs,
+        link_args : sanitize_shift_args,
+        dependencies : math_lib,
+    )
+    test('test_adm_dwt2_16_shift', test_adm_dwt2_16_shift)
+endif
