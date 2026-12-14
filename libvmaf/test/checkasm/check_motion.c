@@ -83,9 +83,47 @@ static const struct { unsigned w, h; } sizes[] = {
     { 4,   4  },
     { 16,  16 },
     { 32,  18 },
+    { 64,  12 },
+    { 66,  8  },
+    { 97,  20 },
+    { 130, 9  },
     { 173, 31 },
     { MAX_WIDTH, MAX_HEIGHT },
 };
+
+
+/* Test pictures for the motion pipelines. kind 0: independent random pictures (large differences);
+ * kind 1: the second picture is the first plus a little noise, as consecutive frames are;
+ * kinds 2..5: constant differences of D - 1, D, -D and -(D + 1) in the rows of every other band
+ * of eight, with D = 2^(bpc - 1), where the first filter output y = d * 2^(16 - bpc) is just
+ * inside or outside int16, and noise in the other rows. */
+static void fill_motion_pair(int kind, unsigned bpc, uint16_t *prev, uint16_t *cur,
+                             unsigned w, unsigned h)
+{
+    const int maxv = (1 << bpc) - 1;
+    const int D = 1 << (bpc - 1);
+    const int diffs[4] = { D - 1, D, -D, -(D + 1) };
+    for (unsigned r = 0; r < h; r++)
+        for (unsigned c = 0; c < w; c++) {
+            int p = (int) (checkasm_rand_uint32() & maxv);
+            int q;
+            if (kind == 0) {
+                q = (int) (checkasm_rand_uint32() & maxv);
+            } else if (kind == 1 || ((r / 8) & 1)) {
+                q = p + (int) (checkasm_rand_uint32() % 13) - 6;
+                q = q < 0 ? 0 : q > maxv ? maxv : q;
+            } else {
+                const int d = diffs[kind - 2];
+                /* d = prev - cur */
+                if (d >= 0) { q = 100 > maxv ? maxv : 100; p = q + d; }
+                else        { p = 100 > maxv ? maxv : 100; q = p - d; }
+                if (p > maxv) p = maxv;
+                if (q > maxv) q = maxv;
+            }
+            prev[r * w + c] = (uint16_t) p;
+            cur[r * w + c] = (uint16_t) q;
+        }
+}
 
 static void check_motion_8(void)
 {
@@ -103,8 +141,15 @@ static void check_motion_8(void)
         INITIALIZE_BUF(prev);
         INITIALIZE_BUF(cur);
 
+        uint16_t wprev[MAX_WIDTH * MAX_HEIGHT], wcur[MAX_WIDTH * MAX_HEIGHT];
+        for (int kind = 0; kind < 6; kind++) {
         for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
             const unsigned w = sizes[i].w, h = sizes[i].h;
+            fill_motion_pair(kind, 8, wprev, wcur, w, h);
+            for (unsigned n = 0; n < w * h; n++) {
+                prev[n] = (uint8_t) wprev[n];
+                cur[n] = (uint8_t) wcur[n];
+            }
             CLEAR_BUF(y_row_c);
             CLEAR_BUF(y_row_a);
 
@@ -115,12 +160,18 @@ static void check_motion_8(void)
 
             if (sad_c != sad_a) {
                 if (checkasm_fail())
-                    fprintf(stderr, "%ux%u: expected %llu, got %llu\n", w, h,
+                    fprintf(stderr, "%ux%u kind %d: expected %llu, got %llu\n", w, h, kind,
                             (unsigned long long) sad_c,
                             (unsigned long long) sad_a);
             }
         }
+        }
 
+        fill_motion_pair(1, 8, wprev, wcur, MAX_WIDTH, MAX_HEIGHT);
+        for (unsigned n = 0; n < MAX_WIDTH * MAX_HEIGHT; n++) {
+            prev[n] = (uint8_t) wprev[n];
+            cur[n] = (uint8_t) wcur[n];
+        }
         checkasm_bench_new(prev, MAX_WIDTH, cur, MAX_WIDTH, y_row_a,
                             MAX_WIDTH, MAX_HEIGHT, 8);
     }
@@ -142,15 +193,11 @@ static void check_motion_16(unsigned bpc)
         INITIALIZE_BUF(prev);
         INITIALIZE_BUF(cur);
 
-        const uint16_t mask = (uint16_t) ((1 << bpc) - 1);
-        for (size_t i = 0; i < MAX_WIDTH * MAX_HEIGHT; i++) {
-            prev[i] &= mask;
-            cur[i]  &= mask;
-        }
-
+        for (int kind = 0; kind < 6; kind++) {
         for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
             const unsigned w = sizes[i].w, h = sizes[i].h;
             const ptrdiff_t stride = (ptrdiff_t) w * sizeof(uint16_t);
+            fill_motion_pair(kind, bpc, prev, cur, w, h);
             CLEAR_BUF(y_row_c);
             CLEAR_BUF(y_row_a);
 
@@ -165,12 +212,15 @@ static void check_motion_16(unsigned bpc)
 
             if (sad_c != sad_a) {
                 if (checkasm_fail())
-                    fprintf(stderr, "%ux%u @%dbpc: expected %llu, got %llu\n",
-                            w, h, bpc, (unsigned long long) sad_c,
+                    fprintf(stderr, "%ux%u @%dbpc kind %d: expected %llu, got %llu\n",
+                            w, h, bpc, kind, (unsigned long long) sad_c,
                             (unsigned long long) sad_a);
             }
         }
+        }
 
+        /* the benchmark runs on consecutive-frame-like pictures */
+        fill_motion_pair(1, bpc, prev, cur, MAX_WIDTH, MAX_HEIGHT);
         const ptrdiff_t stride = MAX_WIDTH * sizeof(uint16_t);
         checkasm_bench_new((const uint8_t *) prev, stride,
                             (const uint8_t *) cur, stride, y_row_a,
