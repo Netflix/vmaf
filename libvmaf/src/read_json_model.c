@@ -373,7 +373,7 @@ static int parse_colorspace(json_stream *s, VmafColor *color,
     return 0;
 }
 
-/* "resolution": {"display": 1080 | 2160} */
+/* "resolution": {"display": 480 | 720 | 1080 | 2160} */
 static int parse_resolution(json_stream *s, VmafModel *model)
 {
     unsigned display_resolution = 0;
@@ -386,10 +386,8 @@ static int parse_resolution(json_stream *s, VmafModel *model)
         if (json_next(s) != JSON_NUMBER)
             return -EINVAL;
         const double value = json_get_number(s);
-        if (value == 1080)
-            display_resolution = 1080;
-        else if (value == 2160)
-            display_resolution = 2160;
+        if (value == 480 || value == 720 || value == 1080 || value == 2160)
+            display_resolution = value;
         else
             return -EINVAL;
     }
