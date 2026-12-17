@@ -1,6 +1,8 @@
 #ifndef FEATURE_ADM_H_
 #define FEATURE_ADM_H_
 
+#include "dict.h"
+#include "libvmaf/picture.h"
 #include "mem.h"
 #include "stdio.h"
 #include <errno.h>
@@ -13,7 +15,7 @@
 #include "builtin_clz.h"
 #endif
 
-static int32_t div_lookup[65537];
+extern int32_t div_lookup[65537];
 static const int32_t div_Q_factor = 1073741824; // 2^30
 
 static inline void div_lookup_generator() {
@@ -24,12 +26,64 @@ static inline void div_lookup_generator() {
     }
 }
 
+#ifndef MIN
+#define MIN(x, y) (((x) < (y)) ? (x) : (y))
+#endif
+#ifndef MAX
+#define MAX(x, y) (((x) > (y)) ? (x) : (y))
+#endif
+
+#define ADM_RING_ROWS 4
+#define ADM_RING_ROW(r) ((r) & (ADM_RING_ROWS - 1))
+
+#define ADM_COS_1DEG_SQ (cos(1.0 * M_PI / 180.0) * cos(1.0 * M_PI / 180.0))
+
+#ifndef __CUDACC__
+static inline uint16_t get_best15_from32(uint32_t temp, int *x)
+{
+    int k = __builtin_clz(temp);    //built in for intel
+    k = 17 - k;
+    temp = (temp + (1 << (k - 1))) >> k;
+    *x = k;
+    return temp;
+}
+#endif
+
+#define ADM_CM_ACCUM_ROUND(x, thr, shift_xsub, x_sq, add_shift_xsq, shift_xsq, val, \
+                           add_shift_xcub, shift_xcub, accum_inner) \
+{ \
+    x = abs(x) - ((int32_t)(thr) << shift_xsub); \
+    x = x < 0 ? 0 : x; \
+    x_sq = (int32_t)((((int64_t)x * x) + add_shift_xsq) >> shift_xsq); \
+    val = (((int64_t)x_sq * x) + add_shift_xcub) >> shift_xcub; \
+    accum_inner += val; \
+}
+
+#define I4_ADM_CM_ACCUM_ROUND(x, thr, shift_sub, x_sq, add_shift_sq, shift_sq, val, \
+                              add_shift_cub, shift_cub, accum_inner)    \
+{ \
+    x = abs(x) - (thr >> shift_sub); \
+    x = x < 0 ? 0 : x; \
+    x_sq = (int32_t)((((int64_t)x * x) + add_shift_sq) >> shift_sq); \
+    val = (((int64_t)x_sq * x) + add_shift_cub) >> shift_cub; \
+    accum_inner += val; \
+}
+
 typedef struct adm_dwt_band_t {
-    int16_t *band_a; /* Low-pass V + low-pass H. */
+    int16_t *band_a;
     int16_t *band_v; /* Low-pass V + high-pass H. */
     int16_t *band_h; /* High-pass V + low-pass H. */
     int16_t *band_d; /* High-pass V + high-pass H. */
+    int32_t *band_a32;
 } adm_dwt_band_t;
+
+static inline void adm_dwt_ll_store(const adm_dwt_band_t *dst, int i, int dst_stride, int j, int32_t v)
+{
+    if (dst->band_a32)
+        dst->band_a32[(size_t)i * dst_stride + j] = (int16_t)v;
+    else
+        dst->band_a[(size_t)i * dst_stride + j] = (int16_t)v;
+}
 
 typedef struct i4_adm_dwt_band_t {
     int32_t *band_a; /* Low-pass V + low-pass H. */
@@ -38,88 +92,168 @@ typedef struct i4_adm_dwt_band_t {
     int32_t *band_d; /* High-pass V + high-pass H. */
 } i4_adm_dwt_band_t;
 
+struct AdmState;
+struct AdmBuffer;
+typedef struct AdmScore {
+    double score, num, den, aim;  // adm2, adm_num, adm_den, aim
+    double scores[8];             // per-scale num/den pairs (scale0..3)
+    double aim_scales[4];
+} AdmScore;
+
+typedef void (*adm_score_scale_fn)(const struct AdmState *s, struct AdmBuffer *buf, int scale,
+                                   const VmafPicture *ref_pic, const VmafPicture *dis_pic, AdmScore out[2]);
+
+typedef struct AdmScaleInfo {
+    int in_w, in_h;
+    int w, h;
+    int *ind_y[4], *ind_x[4];
+    int row0, row1, col0, col1;
+    adm_score_scale_fn score;
+} AdmScaleInfo;
+
+struct AdmBuffer;
+
+typedef void (*adm_dwt2_row_fn)(const void *src, const adm_dwt_band_t *dst, struct AdmBuffer *buf, int w, int h,
+                                int src_stride, int dst_stride, int i, int hvd_row,
+                                int col_in0, int col_in1);
+
+typedef void (*adm_dwt2_s123_row_fn)(const int32_t *i4_ref_scale, const int32_t *i4_curr_dis, struct AdmBuffer *buf,
+                                     int w, int h, int ref_stride, int dis_stride, int dst_stride, int scale,
+                                     int i, int hvd_row, int col_in0, int col_in1);
+
 typedef struct AdmBuffer {
-    size_t ind_size_x, ind_size_y; // strides size for intermidate buffers
+    size_t ind_size_x;
+    int stride;
     void *data_buf;   // buffer for adm intermidiate data calculations
     void *tmp_ref;    // buffer for adm intermidiate data calculations
-    void *buf_x_orig; // buffer for storing imgcoeff values along x.
-    void *buf_y_orig; // buffer for storing imgcoeff values along y.
-    int *ind_y[4], *ind_x[4];
+    int32_t *cm_scratch;
+    int dwt_row0, dwt_row1, dwt_col0, dwt_col1;
+    const void *pipe_ref_src, *pipe_dis_src;
+    int pipe_ref_stride, pipe_dis_stride, pipe_w, pipe_h;
+    int bpc;
+    adm_dwt2_row_fn dwt2_row;
+    adm_dwt2_s123_row_fn dwt2_row_s123;
+    uint64_t den_accum[3];
+    uint32_t den_shift_accum, den_shift_cub;
+    double enhn_gain_limit;
+    int32_t *div_lookup;
+    int **ind_y, **ind_x;
+    AdmScaleInfo scales[4];
+    void *ind_mem;
 
     adm_dwt_band_t ref_dwt2;
     adm_dwt_band_t dis_dwt2;
     adm_dwt_band_t decouple_r;
     adm_dwt_band_t decouple_a;
-    adm_dwt_band_t csf_a;
-    adm_dwt_band_t csf_f;
 
     i4_adm_dwt_band_t i4_ref_dwt2;
     i4_adm_dwt_band_t i4_dis_dwt2;
     i4_adm_dwt_band_t i4_decouple_r;
     i4_adm_dwt_band_t i4_decouple_a;
-    i4_adm_dwt_band_t i4_csf_a;
-    i4_adm_dwt_band_t i4_csf_f;
 } AdmBuffer;
 
 #ifndef NUM_BUFS_ADM
 #define NUM_BUFS_ADM 30
 #endif
 
+typedef struct AdmCsf {
+    uint16_t i_rfactor[3];
+    uint32_t rfactor[3];
+    float factor[3];
+    double noise_weight;
+} AdmCsf;
+
+typedef void (*adm_dwt_decouple_cm_kernel)(AdmBuffer *buf, int w, int h, int src_stride, const AdmCsf *const csf[2],
+        int n_vd, float num[2], float aim[2]);
+typedef void (*i4_adm_dwt_decouple_cm_kernel)(AdmBuffer *buf, int w, int h, int src_stride, int scale, const AdmCsf *const csf[2],
+        int n_vd, float num[2], float aim[2]);
+
+typedef void (*adm_dwt2_lo_fn)(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
+                               int src_stride, int dst_stride);
+
+typedef struct AdmState {
+    AdmBuffer buf;
+    bool debug;
+    bool adm_skip_aim;
+    bool adm_approx_cube;
+    adm_dwt_decouple_cm_kernel adm_dwt_decouple_cm;
+    i4_adm_dwt_decouple_cm_kernel i4_adm_dwt_decouple_cm;
+    bool adm_skip_scale0;
+    adm_dwt2_lo_fn dwt2_lo;
+    AdmCsf csf[2][4];
+    double adm_csf_diag_scale;
+    double adm_csf_scale;
+    double adm_dlm_weight;
+    double adm_enhn_gain_limit;
+    double adm_norm_view_dist;
+    double adm_norm_view_dist_extra;
+    double adm_noise_weight;
+    double adm_min_val;
+    int adm_ref_display_height;
+    int adm_csf_mode;
+    VmafDictionary *feature_name_dict;
+    // secondary feature-name dictionary, rendered as if adm_norm_view_dist ==
+    // adm_norm_view_dist_extra; used to register the secondary viewing-distance
+    // scores under the exact names a second model (at that viewing distance)
+    // looks up. Only allocated when adm_norm_view_dist_extra > 0.
+    VmafDictionary *feature_name_dict_extra;
+} AdmState;
+
+static inline int adm_n_view_dist(const AdmState *s)
+{
+    return s->adm_norm_view_dist_extra > 0.0 ? 2 : 1;
+}
+
+void adm_init_dispatch(AdmState *s);
+
+void adm_csf_init(AdmState *s);
+
 int adm_buffer_alloc(AdmBuffer *buf, int w, int h);
 void adm_buffer_free(AdmBuffer *buf);
 void dwt2_src_indices_filt(int **src_ind_y, int **src_ind_x, int w, int h);
 
-void adm_dwt2_8(const uint8_t *src, const adm_dwt_band_t *dst,
-                 AdmBuffer *buf, int w, int h, int src_stride, int dst_stride);
+void dwt2_tap_range(int n, int lo, int hi, int *tlo, int *thi);
 
-void adm_dwt2_16(const uint16_t *src, const adm_dwt_band_t *dst,
-                  AdmBuffer *buf, int w, int h, int src_stride,
-                  int dst_stride, int inp_size_bits);
+void adm_dwt2_8_row(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
+        int src_stride, int dst_stride, int i, int hvd_row, int col_in0, int col_in1);
 
-void adm_decouple(AdmBuffer *buf, int w, int h, int stride,
-                   double adm_enhn_gain_limit, int32_t *adm_div_lookup);
+void adm_dwt2_16_row(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
+        int src_stride, int dst_stride, int i, int hvd_row, int col_in0, int col_in1);
 
-void adm_csf(AdmBuffer *buf, int w, int h, int stride,
-             double adm_norm_view_dist, int adm_ref_display_height,
-             int adm_csf_mode, double adm_csf_scale,
-             double adm_csf_diag_scale, bool measure_aim);
+static inline void adm_pipe_dwt_row(AdmBuffer *buf, int r, int dst_stride, int in0, int in1)
+{
+    buf->dwt2_row(buf->pipe_ref_src, &buf->ref_dwt2, buf, buf->pipe_w, buf->pipe_h, buf->pipe_ref_stride, dst_stride,
+                  r, ADM_RING_ROW(r), in0, in1);
+    buf->dwt2_row(buf->pipe_dis_src, &buf->dis_dwt2, buf, buf->pipe_w, buf->pipe_h, buf->pipe_dis_stride, dst_stride,
+                  r, ADM_RING_ROW(r), in0, in1);
+}
 
-float adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
-             double adm_norm_view_dist, int adm_ref_display_height,
-             int adm_csf_mode, double adm_csf_scale,
-             double adm_csf_diag_scale, double adm_noise_weight,
-             bool measure_aim);
+static inline void adm_pipe_dwt_row_s123(AdmBuffer *buf, int scale, int r, int dst_stride, int in0, int in1)
+{
+    buf->dwt2_row_s123((const int32_t *)buf->pipe_ref_src, (const int32_t *)buf->pipe_dis_src, buf, buf->pipe_w,
+                       buf->pipe_h, buf->pipe_ref_stride, buf->pipe_dis_stride, dst_stride, scale, r,
+                       ADM_RING_ROW(r), in0, in1);
+}
 
-void adm_decouple_s123(AdmBuffer *buf, int w, int h, int stride,
-                        double adm_enhn_gain_limit, int32_t *adm_div_lookup);
+void adm_decouple_row(AdmBuffer *buf, int src_row, int dst_row, int left, int right, int stride,
+                      double adm_enhn_gain_limit, int32_t *adm_div_lookup);
 
-void adm_dwt2_s123_combined(const int32_t *i4_ref_scale,
-                             const int32_t *i4_curr_dis, AdmBuffer *buf,
-                             int w, int h, int ref_stride, int dis_stride,
-                             int dst_stride, int scale);
+void adm_dwt_decouple_cm(AdmBuffer *buf, int w, int h, int src_stride, const AdmCsf *const csf[2], int n_vd,
+        float num[2], float aim[2]);
 
-void i4_adm_csf(AdmBuffer *buf, int scale, int w, int h, int stride,
-                 double adm_norm_view_dist, int adm_ref_display_height,
-                 int adm_csf_mode, double adm_csf_scale,
-                 double adm_csf_diag_scale, bool measure_aim);
+void adm_decouple_s123_row(AdmBuffer *buf, int src_row, int dst_row, int left, int right, int stride,
+                           double adm_enhn_gain_limit, int32_t *adm_div_lookup);
 
-float i4_adm_cm(AdmBuffer *buf, int w, int h, int src_stride,
-                 int csf_a_stride, int scale, double adm_norm_view_dist,
-                 int adm_ref_display_height, int adm_csf_mode,
-                 double adm_csf_scale, double adm_csf_diag_scale,
-                 double adm_noise_weight, bool measure_aim);
+void adm_dwt2_s123_combined_row(const int32_t *i4_ref_scale, const int32_t *i4_curr_dis, AdmBuffer *buf, int w, int h,
+        int ref_stride, int dis_stride, int dst_stride, int scale, int i, int hvd_row, int col_in0, int col_in1);
 
-float adm_csf_den_scale(const adm_dwt_band_t *src, int w, int h,
-                         int src_stride, double adm_norm_view_dist,
-                         int adm_ref_display_height, int adm_csf_mode,
-                         double adm_csf_scale, double adm_csf_diag_scale,
-                         double adm_noise_weight);
+void i4_adm_dwt_decouple_cm(AdmBuffer *buf, int w, int h, int src_stride, int scale, const AdmCsf *const csf[2], int n_vd,
+        float num[2], float aim[2]);
 
-float adm_csf_den_s123(const i4_adm_dwt_band_t *src, int scale, int w, int h,
-                        int src_stride, double adm_norm_view_dist,
-                        int adm_ref_display_height, int adm_csf_mode,
-                        double adm_csf_scale, double adm_csf_diag_scale,
-                        double adm_noise_weight);
+void adm_csf_den_scale_row(const adm_dwt_band_t *src, int row, int left, int right, int src_stride, uint64_t out[3]);
+
+void adm_csf_den_s123_row(const i4_adm_dwt_band_t *src, int scale, int row, int left, int right, int src_stride,
+        uint32_t shift_cub, uint64_t out[3]);
 
 /* Enhancement gain imposed on adm, must be >= 1.0, where 1.0 means the gain is completely disabled */
 #ifndef DEFAULT_ADM_ENHN_GAIN_LIMIT
@@ -136,6 +270,37 @@ float adm_csf_den_s123(const i4_adm_dwt_band_t *src, int scale, int w, int h,
 
 #ifndef ADM_BORDER_FACTOR
 #define ADM_BORDER_FACTOR (0.1)
+
+static inline void adm_decouple_cols(int w, int *left, int *right)
+{
+    int l = w * ADM_BORDER_FACTOR - 0.5 - 1; // -1 for filter tap
+    int r = w - l + 2; // +2 for filter tap
+    *left = l < 0 ? 0 : l;
+    *right = r > w ? w : r;
+}
+
+static inline int32_t adm_den_shift_accum_scale0(int w, int h)
+{
+    const int left = w * ADM_BORDER_FACTOR - 0.5;
+    const int top = h * ADM_BORDER_FACTOR - 0.5;
+    const int32_t shift = (int32_t)ceil(log2((h - 2 * top) * (w - 2 * left)) - 20);
+    return shift > 0 ? shift : 0;
+}
+
+float adm_csf_den_scale_finish(uint64_t accum_h, uint64_t accum_v, uint64_t accum_d, int32_t shift_accum, int w, int h,
+        const AdmCsf *csf);
+
+static inline void adm_den_shifts_s123(int w, int h, uint32_t *shift_accum, uint32_t *shift_cub)
+{
+    const int left = w * ADM_BORDER_FACTOR - 0.5;
+    const int top = h * ADM_BORDER_FACTOR - 0.5;
+    *shift_cub = (uint32_t)ceil(log2(w - 2 * left));
+    *shift_accum = (uint32_t)ceil(log2(h - 2 * top));
+}
+
+float adm_csf_den_s123_finish(uint64_t accum_h, uint64_t accum_v, uint64_t accum_d, int scale, uint32_t shift_accum,
+        uint32_t shift_cub, int w, int h,
+        const AdmCsf *csf);
 #endif // !ADM_BORDER_FACTOR
 
 /* noise multiplicative weight */
@@ -176,8 +341,6 @@ enum ADM_CSF_MODE {
 #define DEFAULT_ADM_CSF_LUM (100.0)
 #endif // !DEFAULT_ADM_CSF_LUM
 
-#define DIVS(n, d) ((n) / (d))
-
 static const int16_t dwt2_db2_coeffs_lo[10] = {15826, 27411, 7345, -4240};
 static const int16_t dwt2_db2_coeffs_hi[10] = {-4240, -7345, 27411, -15826};
 
@@ -187,6 +350,13 @@ static const int32_t dwt2_db2_coeffs_hi_sum = 0;
 #ifndef ONE_BY_15
 #define ONE_BY_15 8738
 #endif
+
+#ifndef ONE_BY_30
+#define ONE_BY_30 4369
+#endif
+
+#define ADM_CSF16_FLT_FRAC (8 * (ONE_BY_30 - 4096))
+#define ADM_CSF16_RND_FRAC (8 * (ONE_BY_15 - 8192))
 
 #ifndef I4_ONE_BY_15
 #define I4_ONE_BY_15 286331153

@@ -16,6 +16,7 @@
  *
  */
 
+#include <limits.h>
 #include "barten_csf_tools.h"
 #include "cpu.h"
 #include "dict.h"
@@ -30,81 +31,13 @@
 #if HAVE_AVX512
 #include "x86/adm_avx512.h"
 #endif
-#elif ARCH_AARCH64
-#include "arm64/adm_neon.h"
-#include <arm_neon.h>
 #endif
 
-#define MAX(x, y) (((x) > (y)) ? (x) : (y))
+_Static_assert(ONE_BY_15 == 2 * ONE_BY_30, "the centre term shares the product of the filtered csf");
+_Static_assert(ONE_BY_30 > 4096 && ONE_BY_15 > 8192 && ADM_CSF16_RND_FRAC < 32768,
+               "the 16 bit lane csf filter needs small remainder constants");
 
-typedef struct AdmState {
-    AdmBuffer buf;
-    bool debug;
-    bool adm_skip_aim;
-    bool adm_skip_scale0;
-    double adm_csf_diag_scale;
-    double adm_csf_scale;
-    double adm_dlm_weight;
-    double adm_enhn_gain_limit;
-    double adm_norm_view_dist;
-    double adm_norm_view_dist_extra;
-    double adm_noise_weight;
-    double adm_min_val;
-    int adm_ref_display_height;
-    int adm_csf_mode;
-    void (*dwt2_8)(const uint8_t *src, const adm_dwt_band_t *dst,
-                   AdmBuffer *buf, int w, int h, int src_stride,
-                   int dst_stride);
-    void (*dwt2_16)(const uint16_t *src, const adm_dwt_band_t *dst,
-                    AdmBuffer *buf, int w, int h, int src_stride,
-                    int dst_stride, int inp_size_bits);
-    void (*adm_decouple)(AdmBuffer *buf, int w, int h, int stride,
-                         double adm_enhn_gain_limit,
-                         int32_t *adm_div_lookup);
-    void (*adm_decouple_s123)(AdmBuffer *buf, int w, int h, int stride,
-                              double adm_enhn_gain_limit,
-                              int32_t *adm_div_lookup);
-    float (*adm_csf_den_scale)(const adm_dwt_band_t *src, int w, int h,
-                               int src_stride, double adm_norm_view_dist,
-                               int adm_ref_display_height,
-                               int adm_csf_mode, double adm_csf_scale,
-                               double adm_csf_diag_scale,
-                               double adm_noise_weight);
-    void (*adm_csf)(AdmBuffer *buf, int w, int h, int stride,
-                    double adm_norm_view_dist, int adm_ref_display_height,
-                    int adm_csf_mode, double adm_csf_scale,
-                    double adm_csf_diag_scale, bool measure_aim);
-    float (*adm_cm)(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
-                    double adm_norm_view_dist, int adm_ref_display_height,
-                    int adm_csf_mode, double adm_csf_scale,
-                    double adm_csf_diag_scale, double adm_noise_weight,
-                    bool measure_aim);
-    void (*adm_dwt2_s123_combined)(const int32_t *i4_ref_scale, const int32_t *i4_curr_dis,
-                                   AdmBuffer *buf, int w, int h, int ref_stride,
-                                   int dis_stride, int dst_stride, int scale);
-    float (*adm_csf_den_s123)(const i4_adm_dwt_band_t *src, int scale, int w, int h,
-                              int src_stride, double adm_norm_view_dist,
-                              int adm_ref_display_height,
-                              int adm_csf_mode, double adm_csf_scale,
-                              double adm_csf_diag_scale,
-                              double adm_noise_weight);
-    void (*i4_adm_csf)(AdmBuffer *buf, int scale, int w, int h, int stride,
-                       double adm_norm_view_dist, int adm_ref_display_height,
-                       int adm_csf_mode, double adm_csf_scale,
-                       double adm_csf_diag_scale, bool measure_aim);
-    float (*i4_adm_cm)(AdmBuffer *buf, int w, int h, int src_stride,
-                       int csf_a_stride, int scale, double adm_norm_view_dist,
-                       int adm_ref_display_height,
-                       int adm_csf_mode, double adm_csf_scale,
-                       double adm_csf_diag_scale, double adm_noise_weight,
-                       bool measure_aim);
-    VmafDictionary *feature_name_dict;
-    // secondary feature-name dictionary, rendered as if adm_norm_view_dist ==
-    // adm_norm_view_dist_extra; used to register the secondary viewing-distance
-    // scores under the exact names a second model (at that viewing distance)
-    // looks up. Only allocated when adm_norm_view_dist_extra > 0.
-    VmafDictionary *feature_name_dict_extra;
-} AdmState;
+int32_t div_lookup[65537];
 
 static const VmafOption options[] = {
     {
@@ -224,6 +157,14 @@ static const VmafOption options[] = {
         .default_val.b = false,
     },
     {
+        .name = "adm_approx_cube",
+        .help = "accumulate the cubes of adm_cm in floating point instead of 64 bit fixed point: the scores differ "
+                "by about 1e-7 relative from the exact ones. Only used where an approximate kernel exists (avx512)",
+        .offset = offsetof(AdmState, adm_approx_cube),
+        .type = VMAF_OPT_TYPE_BOOL,
+        .default_val.b = false,
+    },
+    {
         .name = "adm_skip_scale0",
         .alias = "ssz",
         .help = "skip the calculation of scale 0",
@@ -266,1122 +207,222 @@ dwt_quant_step(const struct dwt_model_params *params, int lambda, int theta,
     return Q;
 }
 
-// i = 0, j = 0: indices y: 1,0,1, x: 1,0,1  for Fixed-point
-#define ADM_CM_THRESH_S_0_0(angles,flt_angles,src_stride,accum,w,h,i,j) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t sum = 0; \
-		int16_t *src_ptr = angles[theta]; \
-		int16_t *flt_ptr = flt_angles[theta]; \
-		sum += flt_ptr[src_stride + 1]; \
-		sum += flt_ptr[src_stride]; \
-		sum += flt_ptr[src_stride + 1]; \
-		sum += flt_ptr[1]; \
-		sum += (int16_t)(((ONE_BY_15 * abs((int32_t) src_ptr[0]))+ 2048)>>12);\
-		sum += flt_ptr[1]; \
-		sum += flt_ptr[src_stride + 1]; \
-		sum += flt_ptr[src_stride]; \
-		sum += flt_ptr[src_stride + 1]; \
-		*accum += sum; \
-	} \
+void adm_csf_init(AdmState *s)
+{
+    const int display_height = s->adm_ref_display_height;
+    for (int v = 0; v < adm_n_view_dist(s); v++) {
+        const double view_dist = v ? s->adm_norm_view_dist_extra : s->adm_norm_view_dist;
+        for (int scale = 0; scale < 4; scale++) {
+            float factor1, factor2;
+            switch (s->adm_csf_mode) {
+            case ADM_CSF_MODE_BARTEN:
+                factor1 = barten_csf(scale, view_dist, display_height, DEFAULT_ADM_CSF_LUM, s->adm_csf_scale);
+                factor2 = barten_csf(scale, view_dist, display_height, DEFAULT_ADM_CSF_LUM, s->adm_csf_diag_scale);
+                break;
+            case ADM_CSF_MODE_BARTEN_WATSON_BLEND:
+                factor1 = barten_watson_blend_csf(scale, 0, view_dist, display_height);
+                factor2 = barten_watson_blend_csf(scale, 1, view_dist, display_height);
+                break;
+            case ADM_CSF_MODE_BARTEN_WATSON_BLEND_MAE:
+                factor1 = barten_watson_blend_csf_mae(scale, 0, view_dist, display_height);
+                factor2 = barten_watson_blend_csf_mae(scale, 1, view_dist, display_height);
+                break;
+            case ADM_CSF_MODE_WATSON97:
+            default:
+                factor1 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 1, view_dist, display_height);
+                factor2 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 2, view_dist, display_height);
+                break;
+            }
+            AdmCsf *c = &s->csf[v][scale];
+            c->factor[0] = c->factor[1] = factor1;
+            c->factor[2] = factor2;
+            c->noise_weight = s->adm_noise_weight;
+            for (int b = 0; b < 3; b++)
+                c->rfactor[b] = (uint32_t)(c->factor[b] * pow(2, 32));
+
+            if (fabs(view_dist * display_height - DEFAULT_ADM_NORM_VIEW_DIST * DEFAULT_ADM_REF_DISPLAY_HEIGHT) < 1.0e-8 &&
+                s->adm_csf_mode == ADM_CSF_MODE_WATSON97) {
+                c->i_rfactor[0] = c->i_rfactor[1] = 36453;
+                c->i_rfactor[2] = 49417;
+            } else {
+                c->i_rfactor[0] = (uint16_t)(c->factor[0] * pow(2, 21));
+                c->i_rfactor[1] = (uint16_t)(c->factor[1] * pow(2, 21));
+                c->i_rfactor[2] = (uint16_t)(c->factor[2] * pow(2, 23));
+            }
+        }
+    }
 }
 
-// i = 0, j = w-1: indices y: 1,0,1, x: w-2, w-1, w-1
-#define ADM_CM_THRESH_S_0_W_M_1(angles,flt_angles,src_stride,accum,w,h,i,j) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int16_t *src_ptr = angles[theta]; \
-		int16_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		sum += flt_ptr[src_stride + w - 2]; \
-		sum += flt_ptr[src_stride + w - 1]; \
-		sum += flt_ptr[src_stride + w - 1]; \
-		sum += flt_ptr[w - 2]; \
-		sum += (int16_t)(((ONE_BY_15 * abs((int32_t) src_ptr[w - 1]))+ 2048)>>12);\
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[src_stride + w - 2]; \
-		sum += flt_ptr[src_stride + w - 1]; \
-		sum += flt_ptr[src_stride + w - 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 0, j = 1, ..., w-2: indices y: 1,0,1, x: j-1,j,j+1
-#define ADM_CM_THRESH_S_0_J(angles,flt_angles,src_stride,accum,w,h,i,j) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t sum = 0; \
-		int16_t *src_ptr = angles[theta]; \
-		int16_t *flt_ptr = flt_angles[theta]; \
-		sum += flt_ptr[src_stride + j - 1]; \
-		sum += flt_ptr[src_stride + j]; \
-		sum += flt_ptr[src_stride + j + 1]; \
-		sum += flt_ptr[j - 1]; \
-		sum += (int16_t)(((ONE_BY_15 * abs((int32_t) src_ptr[j]))+ 2048)>>12);\
-		sum += flt_ptr[j + 1]; \
-		sum += flt_ptr[src_stride + j - 1]; \
-		sum += flt_ptr[src_stride + j]; \
-		sum += flt_ptr[src_stride + j + 1];  \
-		*accum += sum; \
-	} \
-}
-
-// i = h-1, j = 0: indices y: h-2,h-1,h-1, x: 1,0,1
-#define ADM_CM_THRESH_S_H_M_1_0(angles,flt_angles,src_stride,accum,w,h,i,j) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t sum = 0; \
-		int16_t *src_ptr = angles[theta]; \
-		int16_t *flt_ptr = flt_angles[theta]; \
-		src_ptr += (src_stride * (h - 2)); \
-		flt_ptr += (src_stride * (h - 2)); \
-		sum += flt_ptr[1]; \
-		sum += flt_ptr[0]; \
-		sum += flt_ptr[1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[1]; \
-		sum += (int16_t)(((ONE_BY_15 * abs((int32_t) src_ptr[0]))+ 2048)>>12);\
-		sum += flt_ptr[1]; \
-		sum += flt_ptr[1]; \
-		sum += flt_ptr[0]; \
-		sum += flt_ptr[1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = h-1, j = w-1: indices y: h-2,h-1,h-1, x: w-2, w-1, w-1
-#define ADM_CM_THRESH_S_H_M_1_W_M_1(angles,flt_angles,src_stride,accum,w,h,i,j) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int16_t *src_ptr = angles[theta]; \
-		int16_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		src_ptr += (src_stride * (h - 2)); \
-		flt_ptr += (src_stride * (h - 2)); \
-		sum += flt_ptr[w - 2]; \
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[w - 2]; \
-		sum += (int16_t)(((ONE_BY_15 * abs((int32_t) src_ptr[w - 1]))+ 2048)>>12);\
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 2]; \
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = h-1, j = 1, ..., w-2: indices y: h-2,h-1,h-1, x: j-1,j,j+1
-#define ADM_CM_THRESH_S_H_M_1_J(angles,flt_angles,src_stride,accum,w,h,i,j) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int16_t *src_ptr = angles[theta]; \
-		int16_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		src_ptr += (src_stride * (h - 2)); \
-		flt_ptr += (src_stride * (h - 2)); \
-		sum += flt_ptr[j - 1];\
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[j - 1]; \
-		sum += (int16_t)(((ONE_BY_15 * abs((int32_t) src_ptr[j]))+ 2048)>>12);\
-		sum += flt_ptr[j + 1]; \
-		sum += flt_ptr[j - 1]; \
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 1,..,h-2, j = 1,..,w-2: indices y: i-1,i,i+1, x: j-1,j,j+1
-#define ADM_CM_THRESH_S_I_J(angles,flt_angles,src_stride,accum,w,h,i,j) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t sum = 0; \
-		int16_t *src_ptr = angles[theta]; \
-		int16_t *flt_ptr = flt_angles[theta]; \
-		src_ptr += (src_stride * (i - 1)); \
-		flt_ptr += (src_stride * (i - 1)); \
-		sum += flt_ptr[j - 1]; \
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[j - 1]; \
-		sum += (int16_t)(((ONE_BY_15 * abs((int32_t) src_ptr[j]))+ 2048)>>12);\
-		sum += flt_ptr[j + 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[j - 1]; \
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 1,..,h-2, j = 0: indices y: i-1,i,i+1, x: 1,0,1
-#define ADM_CM_THRESH_S_I_0(angles,flt_angles,src_stride,accum,w,h,i,j) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int16_t *src_ptr = angles[theta]; \
-		int16_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		src_ptr += (src_stride * (i - 1)); \
-		flt_ptr += (src_stride * (i - 1)); \
-		sum += flt_ptr[1]; \
-		sum += flt_ptr[0]; \
-		sum += flt_ptr[1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[1]; \
-		sum += (int16_t)(((ONE_BY_15 * abs((int32_t) src_ptr[0]))+ 2048)>>12);\
-		sum += flt_ptr[1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[1]; \
-		sum += flt_ptr[0]; \
-		sum += flt_ptr[1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 1,..,h-2, j = w-1: indices y: i-1,i,i+1, x: w-2,w-1,w-1
-#define ADM_CM_THRESH_S_I_W_M_1(angles,flt_angles,src_stride,accum,w,h,i,j) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int16_t *src_ptr = angles[theta]; \
-		int16_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		src_ptr += (src_stride * (i-1)); \
-		flt_ptr += (src_stride * (i - 1)); \
-		sum += flt_ptr[w - 2]; \
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[w - 2]; \
-		sum += (int16_t)(((ONE_BY_15 * abs((int32_t) src_ptr[w - 1]))+ 2048)>>12);\
-		sum += flt_ptr[w - 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[w - 2]; \
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 0, j = 0: indices y: 1,0,1, x: 1,0,1  for Fixed-point
-#define I4_ADM_CM_THRESH_S_0_0(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t sum = 0; \
-		int32_t *src_ptr = angles[theta]; \
-		int32_t *flt_ptr = flt_angles[theta]; \
-		sum += flt_ptr[src_stride + 1]; \
-		sum += flt_ptr[src_stride]; \
-		sum += flt_ptr[src_stride + 1]; \
-		sum += flt_ptr[1]; \
-		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs( src_ptr[0]))+ add_bef_shift)>>shift);\
-		sum += flt_ptr[1]; \
-		sum += flt_ptr[src_stride + 1]; \
-		sum += flt_ptr[src_stride]; \
-		sum += flt_ptr[src_stride + 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 0, j = w-1: indices y: 1,0,1, x: w-2, w-1, w-1
-#define I4_ADM_CM_THRESH_S_0_W_M_1(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t *src_ptr = angles[theta]; \
-		int32_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		sum += flt_ptr[src_stride + w - 2]; \
-		sum += flt_ptr[src_stride + w - 1]; \
-		sum += flt_ptr[src_stride + w - 1]; \
-		sum += flt_ptr[w - 2]; \
-		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[w - 1]))+ add_bef_shift)>>shift);\
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[src_stride + w - 2]; \
-		sum += flt_ptr[src_stride + w - 1]; \
-		sum += flt_ptr[src_stride + w - 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 0, j = 1, ..., w-2: indices y: 1,0,1, x: j-1,j,j+1
-#define I4_ADM_CM_THRESH_S_0_J(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t sum = 0; \
-		int32_t *src_ptr = angles[theta]; \
-		int32_t *flt_ptr = flt_angles[theta]; \
-		sum += flt_ptr[src_stride + j - 1]; \
-		sum += flt_ptr[src_stride + j]; \
-		sum += flt_ptr[src_stride + j + 1]; \
-		sum += flt_ptr[j - 1]; \
-		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[j]))+ add_bef_shift)>>shift);\
-		sum += flt_ptr[j + 1]; \
-		sum += flt_ptr[src_stride + j - 1]; \
-		sum += flt_ptr[src_stride + j]; \
-		sum += flt_ptr[src_stride + j + 1];  \
-		*accum += sum; \
-	} \
-}
-
-// i = h-1, j = 0: indices y: h-2,h-1,h-1, x: 1,0,1
-#define I4_ADM_CM_THRESH_S_H_M_1_0(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-	    int32_t sum = 0; \
-	    int32_t *src_ptr = angles[theta]; \
-	    int32_t *flt_ptr = flt_angles[theta]; \
-	    src_ptr += (src_stride * (h - 2)); \
-	    flt_ptr += (src_stride * (h - 2)); \
-	    sum += flt_ptr[1]; \
-	    sum += flt_ptr[0]; \
-	    sum += flt_ptr[1]; \
-	    src_ptr += src_stride; \
-	    flt_ptr += src_stride; \
-	    sum += flt_ptr[1]; \
-	    sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[0]))+ add_bef_shift)>>shift);\
-	    sum += flt_ptr[1]; \
-	    sum += flt_ptr[1]; \
-	    sum += flt_ptr[0]; \
-	    sum += flt_ptr[1]; \
-	    *accum += sum; \
-	} \
-}
-
-// i = h-1, j = w-1: indices y: h-2,h-1,h-1, x: w-2, w-1, w-1
-#define I4_ADM_CM_THRESH_S_H_M_1_W_M_1(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t *src_ptr = angles[theta]; \
-		int32_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		src_ptr += (src_stride * (h - 2)); \
-		flt_ptr += (src_stride * (h - 2)); \
-		sum += flt_ptr[w - 2]; \
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[w - 2]; \
-		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[w - 1]))+ add_bef_shift)>>shift);\
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 2]; \
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = h-1, j = 1, ..., w-2: indices y: h-2,h-1,h-1, x: j-1,j,j+1
-#define I4_ADM_CM_THRESH_S_H_M_1_J(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t *src_ptr = angles[theta]; \
-		int32_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		src_ptr += (src_stride * (h - 2)); \
-		flt_ptr += (src_stride * (h - 2)); \
-		sum += flt_ptr[j - 1];\
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[j - 1]; \
-		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[j]))+ add_bef_shift)>>shift);\
-		sum += flt_ptr[j + 1]; \
-		sum += flt_ptr[j - 1]; \
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 1,..,h-2, j = 1,..,w-2: indices y: i-1,i,i+1, x: j-1,j,j+1
-#define I4_ADM_CM_THRESH_S_I_J(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t sum = 0; \
-		int32_t *src_ptr = angles[theta]; \
-		int32_t *flt_ptr = flt_angles[theta]; \
-		src_ptr += (src_stride * (i - 1)); \
-		flt_ptr += (src_stride * (i - 1)); \
-		sum += flt_ptr[j - 1]; \
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[j - 1]; \
-		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[j]))+ add_bef_shift)>>shift);\
-		sum += flt_ptr[j + 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[j - 1]; \
-		sum += flt_ptr[j]; \
-		sum += flt_ptr[j + 1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 1,..,h-2, j = 0: indices y: i-1,i,i+1, x: 1,0,1
-#define I4_ADM_CM_THRESH_S_I_0(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t *src_ptr = angles[theta]; \
-		int32_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		src_ptr += (src_stride * (i - 1)); \
-		flt_ptr += (src_stride * (i - 1)); \
-		sum += flt_ptr[1]; \
-		sum += flt_ptr[0]; \
-		sum += flt_ptr[1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[1]; \
-		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[0]))+ add_bef_shift)>>shift);\
-		sum += flt_ptr[1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[1]; \
-		sum += flt_ptr[0]; \
-		sum += flt_ptr[1]; \
-		*accum += sum; \
-	} \
-}
-
-// i = 1,..,h-2, j = w-1: indices y: i-1,i,i+1, x: w-2,w-1,w-1
-#define I4_ADM_CM_THRESH_S_I_W_M_1(angles,flt_angles,src_stride,accum,w,h,i,j,add_bef_shift,shift) \
-{ \
-	*accum = 0; \
-	for (int theta = 0; theta < 3; ++theta) { \
-		int32_t *src_ptr = angles[theta]; \
-		int32_t *flt_ptr = flt_angles[theta]; \
-		int32_t sum = 0; \
-		src_ptr += (src_stride * (i-1)); \
-		flt_ptr += (src_stride * (i - 1)); \
-		sum += flt_ptr[w - 2]; \
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[w - 2]; \
-		sum += (int32_t)((((int64_t)I4_ONE_BY_15 * abs((int32_t) src_ptr[w - 1]))+ add_bef_shift)>>shift);\
-		sum += flt_ptr[w - 1]; \
-		src_ptr += src_stride; \
-		flt_ptr += src_stride; \
-		sum += flt_ptr[w - 2]; \
-		sum += flt_ptr[w - 1]; \
-		sum += flt_ptr[w - 1]; \
-		*accum += sum; \
-	} \
-}
-
-#define ADM_CM_ACCUM_ROUND(x, thr, shift_xsub, x_sq, add_shift_xsq, shift_xsq, val, \
-                           add_shift_xcub, shift_xcub, accum_inner) \
-{ \
-    x = abs(x) - ((int32_t)(thr) << shift_xsub); \
-    x = x < 0 ? 0 : x; \
-    x_sq = (int32_t)((((int64_t)x * x) + add_shift_xsq) >> shift_xsq); \
-    val = (((int64_t)x_sq * x) + add_shift_xcub) >> shift_xcub; \
-    accum_inner += val; \
-}
-
-#define I4_ADM_CM_ACCUM_ROUND(x, thr, shift_sub, x_sq, add_shift_sq, shift_sq, val, \
-                              add_shift_cub, shift_cub, accum_inner)    \
-{ \
-    x = abs(x) - (thr >> shift_sub); \
-    x = x < 0 ? 0 : x; \
-    x_sq = (int32_t)((((int64_t)x * x) + add_shift_sq) >> shift_sq); \
-    val = (((int64_t)x_sq * x) + add_shift_cub) >> shift_cub; \
-    accum_inner += val; \
+static void dwt2_src_indices_line(int **ind, int n)
+{
+    const int n_out = (n + 1) / 2;
+    for (int i = 0; i < n_out; i++) {
+        for (int k = 0; k < 4; k++) {
+            int p = 2 * i - 1 + k;
+            if (p < 0)
+                p = -p;
+            if (i > 0 && p >= n)
+                p = 2 * n - p - 1;
+            ind[k][i] = p;
+        }
+    }
 }
 
 void dwt2_src_indices_filt(int **src_ind_y, int **src_ind_x, int w, int h)
 {
-    int ind0, ind1, ind2, ind3;
-    const unsigned h_half = (h + 1) / 2;
-    const unsigned w_half = (w + 1) / 2;
-    unsigned i, j;
-    /* Vertical pass */
-    {   /* i : 0 */
-        src_ind_y[0][0] = 1;
-        src_ind_y[1][0] = 0;
-        src_ind_y[2][0] = 1;
-        src_ind_y[3][0] = 2;
-    }
-    for (i = 1; i < h_half - 2; ++i) { /* i : 1 to  h_half - 3*/
-        ind1 = 2 * i;
-        ind0 = ind1 - 1;
-        ind2 = ind1 + 1;
-        ind3 = ind1 + 2;
-        src_ind_y[0][i] = ind0;
-        src_ind_y[1][i] = ind1;
-        src_ind_y[2][i] = ind2;
-        src_ind_y[3][i] = ind3;
-    }
-    for (i = h_half - 2; i < h_half; ++i) { /* i : h_half - 3 to  h_half */
-        ind1 = 2 * i;
-        ind0 = ind1 - 1;
-        ind2 = ind1 + 1;
-        ind3 = ind1 + 2;
-        if (ind0 >= h) {
-            ind0 = (2 * h - ind0 - 1);
-        }
-        if (ind1 >= h) {
-            ind1 = (2 * h - ind1 - 1);
-        }
-        if (ind2 >= h) {
-            ind2 = (2 * h - ind2 - 1);
-        }
-        if (ind3 >= h) {
-            ind3 = (2 * h - ind3 - 1);
-        }
-        src_ind_y[0][i] = ind0;
-        src_ind_y[1][i] = ind1;
-        src_ind_y[2][i] = ind2;
-        src_ind_y[3][i] = ind3;
-    }
-
-    /* Horizontal pass */
-    {   /* j : 0 */
-        src_ind_x[0][0] = 1;
-        src_ind_x[1][0] = 0;
-        src_ind_x[2][0] = 1;
-        src_ind_x[3][0] = 2;
-    }
-    for (j = 1; j < w_half - 2; ++j) { /* j : 1 to  w_half - 3 */
-        ind1 = 2 * j;
-        ind0 = ind1 - 1;
-        ind2 = ind1 + 1;
-        ind3 = ind1 + 2;
-        src_ind_x[0][j] = ind0;
-        src_ind_x[1][j] = ind1;
-        src_ind_x[2][j] = ind2;
-        src_ind_x[3][j] = ind3;
-    }
-    for (j = w_half - 2; j < w_half; ++j) { /* j : w_half - 3 to  w_half */
-        ind1 = 2 * j;
-        ind0 = ind1 - 1;
-        ind2 = ind1 + 1;
-        ind3 = ind1 + 2;
-        if (ind0 >= w) {
-            ind0 = (2 * w - ind0 - 1);
-        }
-        if (ind1 >= w) {
-            ind1 = (2 * w - ind1 - 1);
-        }
-        if (ind2 >= w) {
-            ind2 = (2 * w - ind2 - 1);
-        }
-        if (ind3 >= w) {
-            ind3 = (2 * w - ind3 - 1);
-        }
-        src_ind_x[0][j] = ind0;
-        src_ind_x[1][j] = ind1;
-        src_ind_x[2][j] = ind2;
-        src_ind_x[3][j] = ind3;
-    }
+    dwt2_src_indices_line(src_ind_y, h);
+    dwt2_src_indices_line(src_ind_x, w);
 }
 
-#define MIN(x, y) (((x) < (y)) ? (x) : (y))
-#define MAX(x, y) (((x) > (y)) ? (x) : (y))
+/* Whether the angle between (oh,ov) and (th,tv) is less than 1 degree.
+ *
+ * Given that u is the angle (oh,ov) and v is the angle (th,tv), this can
+ * be done by testing the inequvality.
+ *
+ * { (u.v.) >= 0 } AND { (u.v)^2 >= cos(1deg)^2 * ||u||^2 * ||v||^2 }
+ *
+ * Proof:
+ *
+ * cos(theta) = (u.v) / (||u|| * ||v||)
+ *
+ * IF u.v >= 0 THEN
+ *   cos(theta)^2 = (u.v)^2 / (||u||^2 * ||v||^2)
+ *   (u.v)^2 = cos(theta)^2 * ||u||^2 * ||v||^2
+ *
+ *   IF |theta| < 1deg THEN
+ *     (u.v)^2 >= cos(1deg)^2 * ||u||^2 * ||v||^2
+ *   END
+ * ELSE
+ *   |theta| > 90deg
+ * END
+ *
+ * The test is done in floating-point by converting the fixed-point variables back to floating-point. */
+static inline bool adm_angle_flag(int32_t oh, int32_t ov, int32_t th, int32_t tv)
+{
+    const float cos_1deg_sq = ADM_COS_1DEG_SQ;
+    const int64_t ot_dp = (int64_t)oh * th + (int64_t)ov * tv;
+    const int64_t o_mag_sq = (int64_t)oh * oh + (int64_t)ov * ov;
+    const int64_t t_mag_sq = (int64_t)th * th + (int64_t)tv * tv;
 
-void adm_decouple(AdmBuffer *buf, int w, int h, int stride,
+    return (((float)ot_dp / 4096.0) >= 0.0f) &&
+        (((float)ot_dp / 4096.0) * ((float)ot_dp / 4096.0) >=
+            cos_1deg_sq * ((float)o_mag_sq / 4096.0) * ((float)t_mag_sq / 4096.0));
+}
+
+static inline int32_t adm_decouple_k(int32_t o, int32_t t, const int32_t *adm_div_lookup)
+{
+    const int32_t k = (o == 0) ? 32768 : (((int64_t)adm_div_lookup[o + 32768] * t) + 16384) >> 15;
+    return k < 0 ? 0 : (k > 32768 ? 32768 : k);
+}
+
+static inline int32_t adm_decouple_rst(int32_t o, int32_t t, int64_t k, bool angle_flag, double adm_enhn_gain_limit)
+{
+    int32_t rst = (int32_t)(((k * o) + 16384) >> 15);
+    const float rst_f = ((float)k / 32768) * ((float)o / 64);
+
+    if (angle_flag && (rst_f > 0.)) rst = MIN(rst * adm_enhn_gain_limit, t);
+    if (angle_flag && (rst_f < 0.)) rst = MAX(rst * adm_enhn_gain_limit, t);
+    return rst;
+}
+
+void adm_decouple_row(AdmBuffer *buf, int src_row, int dst_row, int left, int right, int stride,
                          double adm_enhn_gain_limit,
                          int32_t *adm_div_lookup)
 {
-    const float cos_1deg_sq = cos(1.0 * M_PI / 180.0) * cos(1.0 * M_PI / 180.0);
-
     const adm_dwt_band_t *ref = &buf->ref_dwt2;
     const adm_dwt_band_t *dis = &buf->dis_dwt2;
     const adm_dwt_band_t *r = &buf->decouple_r;
     const adm_dwt_band_t *a = &buf->decouple_a;
+    const int16_t *ref_band[3] = { ref->band_h, ref->band_v, ref->band_d };
+    const int16_t *dis_band[3] = { dis->band_h, dis->band_v, dis->band_d };
+    int16_t *r_band[3] = { r->band_h, r->band_v, r->band_d };
+    int16_t *a_band[3] = { a->band_h, a->band_v, a->band_d };
 
-    int left = w * ADM_BORDER_FACTOR - 0.5 - 1; // -1 for filter tap
-    int top = h * ADM_BORDER_FACTOR - 0.5 - 1;
-    int right = w - left + 2; // +2 for filter tap
-    int bottom = h - top + 2;
+    for (int j = left; j < right; ++j) {
+        int32_t o[3], t[3];
+        for (int b = 0; b < 3; b++) {
+            o[b] = ref_band[b][src_row * stride + j];
+            t[b] = dis_band[b][src_row * stride + j];
+        }
 
-    if (left < 0) {
-        left = 0;
-    }
-    if (right > w) {
-        right = w;
-    }
-    if (top < 0) {
-        top = 0;
-    }
-    if (bottom > h) {
-        bottom = h;
-    }
+        const bool angle_flag = adm_angle_flag(o[0], o[1], t[0], t[1]);
 
-    int64_t ot_dp, o_mag_sq, t_mag_sq;
-
-    for (int i = top; i < bottom; ++i) {
-        for (int j = left; j < right; ++j) {
-            int16_t oh = ref->band_h[i * stride + j];
-            int16_t ov = ref->band_v[i * stride + j];
-            int16_t od = ref->band_d[i * stride + j];
-            int16_t th = dis->band_h[i * stride + j];
-            int16_t tv = dis->band_v[i * stride + j];
-            int16_t td = dis->band_d[i * stride + j];
-            int16_t rst_h, rst_v, rst_d;
-
-            /* Determine if angle between (oh,ov) and (th,tv) is less than 1 degree.
-             * Given that u is the angle (oh,ov) and v is the angle (th,tv), this can
-             * be done by testing the inequvality.
-             *
-             * { (u.v.) >= 0 } AND { (u.v)^2 >= cos(1deg)^2 * ||u||^2 * ||v||^2 }
-             *
-             * Proof:
-             *
-             * cos(theta) = (u.v) / (||u|| * ||v||)
-             *
-             * IF u.v >= 0 THEN
-             *   cos(theta)^2 = (u.v)^2 / (||u||^2 * ||v||^2)
-             *   (u.v)^2 = cos(theta)^2 * ||u||^2 * ||v||^2
-             *
-             *   IF |theta| < 1deg THEN
-             *     (u.v)^2 >= cos(1deg)^2 * ||u||^2 * ||v||^2
-             *   END
-             * ELSE
-             *   |theta| > 90deg
-             * END
-             */
-            ot_dp = (int64_t)oh * th + (int64_t)ov * tv;
-            o_mag_sq = (int64_t)oh * oh + (int64_t)ov * ov;
-            t_mag_sq = (int64_t)th * th + (int64_t)tv * tv;
-
-            /**
-             * angle_flag is calculated in floating-point by converting fixed-point variables back to
-             * floating-point
-             */
-            int angle_flag = (((float)ot_dp / 4096.0) >= 0.0f) &&
-                (((float)ot_dp / 4096.0) * ((float)ot_dp / 4096.0) >=
-                    cos_1deg_sq * ((float)o_mag_sq / 4096.0) * ((float)t_mag_sq / 4096.0));
-
-            /**
-             * Division th/oh is carried using lookup table and converted to multiplication
-             */
-
-            int32_t tmp_kh = (oh == 0) ?
-                32768 : (((int64_t)adm_div_lookup[oh + 32768] * th) + 16384) >> 15;
-            int32_t tmp_kv = (ov == 0) ?
-                32768 : (((int64_t)adm_div_lookup[ov + 32768] * tv) + 16384) >> 15;
-            int32_t tmp_kd = (od == 0) ?
-                32768 : (((int64_t)adm_div_lookup[od + 32768] * td) + 16384) >> 15;
-
-            int32_t kh = tmp_kh < 0 ? 0 : (tmp_kh > 32768 ? 32768 : tmp_kh);
-            int32_t kv = tmp_kv < 0 ? 0 : (tmp_kv > 32768 ? 32768 : tmp_kv);
-            int32_t kd = tmp_kd < 0 ? 0 : (tmp_kd > 32768 ? 32768 : tmp_kd);
-
-            /**
-             * kh,kv,kd are in Q15 type and oh,ov,od are in Q16 type hence shifted by
-             * 15 to make result Q16
-             */
-            rst_h = ((kh * oh) + 16384) >> 15;
-            rst_v = ((kv * ov) + 16384) >> 15;
-            rst_d = ((kd * od) + 16384) >> 15;
-
-            const float rst_h_f = ((float)kh / 32768) * ((float)oh / 64);
-            const float rst_v_f = ((float)kv / 32768) * ((float)ov / 64);
-            const float rst_d_f = ((float)kd / 32768) * ((float)od / 64);
-
-            if (angle_flag && (rst_h_f > 0.)) rst_h = MIN((rst_h * adm_enhn_gain_limit), th);
-            if (angle_flag && (rst_h_f < 0.)) rst_h = MAX((rst_h * adm_enhn_gain_limit), th);
-
-            if (angle_flag && (rst_v_f > 0.)) rst_v = MIN(rst_v * adm_enhn_gain_limit, tv);
-            if (angle_flag && (rst_v_f < 0.)) rst_v = MAX(rst_v * adm_enhn_gain_limit, tv);
-
-            if (angle_flag && (rst_d_f > 0.)) rst_d = MIN(rst_d * adm_enhn_gain_limit, td);
-            if (angle_flag && (rst_d_f < 0.)) rst_d = MAX(rst_d * adm_enhn_gain_limit, td);
-
-            r->band_h[i * stride + j] = rst_h;
-            r->band_v[i * stride + j] = rst_v;
-            r->band_d[i * stride + j] = rst_d;
-
-            a->band_h[i * stride + j] = th - rst_h;
-            a->band_v[i * stride + j] = tv - rst_v;
-            a->band_d[i * stride + j] = td - rst_d;
+        for (int b = 0; b < 3; b++) {
+            const int32_t k = adm_decouple_k(o[b], t[b], adm_div_lookup);
+            const int32_t rst = adm_decouple_rst(o[b], t[b], k, angle_flag, adm_enhn_gain_limit);
+            r_band[b][dst_row * stride + j] = rst;
+            a_band[b][dst_row * stride + j] = t[b] - rst;
         }
     }
 }
 
-static inline uint16_t get_best15_from32(uint32_t temp, int *x)
+/* adm_decouple_k() for the 32 bit coefficients of the scales 1 to 3: the denominator is first reduced to 15 bits.
+ *
+ * num / den :
+ * DenAbs = Abs(den)
+ * MSBDen = MSB(DenAbs)     (gives position of first 1 bit form msb side)
+ * If (DenAbs < (1 << 15))
+ *      Round = (1<<14)
+ *      Score = (num *  div_lookup[den] + Round ) >> 15
+ * else
+ *      RoundD  = (1<< (16 - MSBDen))
+ *      Round   = (1<< (14 + (17 - MSBDen))
+ *      Score   = (num * div_lookup[(DenAbs + RoundD )>>(17 - MSBDen)]*sign(Denominator) + Round)
+ *                  >> ((15 + (17 - MSBDen))
+ */
+static inline int64_t adm_decouple_k_s123(int32_t o, int32_t t, const int32_t *adm_div_lookup)
 {
-    int k = __builtin_clz(temp);    //built in for intel
-    k = 17 - k;
-    temp = (temp + (1 << (k - 1))) >> k;
-    *x = k;
-    return temp;
+    int32_t shift = 0;
+    const uint32_t abs_o = abs(o);
+    const int8_t sign = (o < 0 ? -1 : 1);
+    const uint16_t msb = (abs_o < (32768) ? abs_o : get_best15_from32(abs_o, &shift));
+
+    const int64_t k = (o == 0) ? 32768 : (((int64_t)adm_div_lookup[msb + 32768] * t) * sign +
+        (1 << (14 + shift))) >> (15 + shift);
+    return k < 0 ? 0 : (k > 32768 ? 32768 : k);
 }
 
-void adm_decouple_s123(AdmBuffer *buf, int w, int h, int stride,
+void adm_decouple_s123_row(AdmBuffer *buf, int src_row, int dst_row, int left, int right, int stride,
                               double adm_enhn_gain_limit,
                               int32_t *adm_div_lookup)
 {
-    const float cos_1deg_sq = cos(1.0 * M_PI / 180.0) * cos(1.0 * M_PI / 180.0);
-
     const i4_adm_dwt_band_t *ref = &buf->i4_ref_dwt2;
     const i4_adm_dwt_band_t *dis = &buf->i4_dis_dwt2;
     const i4_adm_dwt_band_t *r = &buf->i4_decouple_r;
     const i4_adm_dwt_band_t *a = &buf->i4_decouple_a;
-    /* The computation of the score is not required for the regions
-    which lie outside the frame borders */
-    int left = w * ADM_BORDER_FACTOR - 0.5 - 1; // -1 for filter tap
-    int top = h * ADM_BORDER_FACTOR - 0.5 - 1;
-    int right = w - left + 2; // +2 for filter tap
-    int bottom = h - top + 2;
+    const int32_t *ref_band[3] = { ref->band_h, ref->band_v, ref->band_d };
+    const int32_t *dis_band[3] = { dis->band_h, dis->band_v, dis->band_d };
+    int32_t *r_band[3] = { r->band_h, r->band_v, r->band_d };
+    int32_t *a_band[3] = { a->band_h, a->band_v, a->band_d };
 
-    if (left < 0) {
-        left = 0;
-    }
-    if (right > w) {
-        right = w;
-    }
-    if (top < 0) {
-        top = 0;
-    }
-    if (bottom > h) {
-        bottom = h;
-    }
+    for (int j = left; j < right; ++j) {
+        int32_t o[3], t[3];
+        for (int b = 0; b < 3; b++) {
+            o[b] = ref_band[b][src_row * stride + j];
+            t[b] = dis_band[b][src_row * stride + j];
+        }
 
-    int64_t ot_dp, o_mag_sq, t_mag_sq;
+        const bool angle_flag = adm_angle_flag(o[0], o[1], t[0], t[1]);
 
-    for (int i = top; i < bottom; ++i)
-    {
-        for (int j = left; j < right; ++j)
-        {
-            int32_t oh = ref->band_h[i * stride + j];
-            int32_t ov = ref->band_v[i * stride + j];
-            int32_t od = ref->band_d[i * stride + j];
-            int32_t th = dis->band_h[i * stride + j];
-            int32_t tv = dis->band_v[i * stride + j];
-            int32_t td = dis->band_d[i * stride + j];
-            int32_t rst_h, rst_v, rst_d;
-
-            /* Determine if angle between (oh,ov) and (th,tv) is less than 1 degree.
-             * Given that u is the angle (oh,ov) and v is the angle (th,tv), this can
-             * be done by testing the inequvality.
-             *
-             * { (u.v.) >= 0 } AND { (u.v)^2 >= cos(1deg)^2 * ||u||^2 * ||v||^2 }
-             *
-             * Proof:
-             *
-             * cos(theta) = (u.v) / (||u|| * ||v||)
-             *
-             * IF u.v >= 0 THEN
-             *   cos(theta)^2 = (u.v)^2 / (||u||^2 * ||v||^2)
-             *   (u.v)^2 = cos(theta)^2 * ||u||^2 * ||v||^2
-             *
-             *   IF |theta| < 1deg THEN
-             *     (u.v)^2 >= cos(1deg)^2 * ||u||^2 * ||v||^2
-             *   END
-             * ELSE
-             *   |theta| > 90deg
-             * END
-             */
-            ot_dp = (int64_t)oh * th + (int64_t)ov * tv;
-            o_mag_sq = (int64_t)oh * oh + (int64_t)ov * ov;
-            t_mag_sq = (int64_t)th * th + (int64_t)tv * tv;
-
-            int angle_flag = (((float)ot_dp / 4096.0) >= 0.0f) &&
-                (((float)ot_dp / 4096.0) * ((float)ot_dp / 4096.0) >=
-                    cos_1deg_sq * ((float)o_mag_sq / 4096.0) * ((float)t_mag_sq / 4096.0));
-
-            /**
-             * Division th/oh is carried using lookup table and converted to multiplication
-             * int64 / int32 is converted to multiplication using following method
-             * num /den :
-             * DenAbs = Abs(den)
-             * MSBDen = MSB(DenAbs)     (gives position of first 1 bit form msb side)
-             * If (DenAbs < (1 << 15))
-             *      Round = (1<<14)
-             *      Score = (num *  div_lookup[den] + Round ) >> 15
-             * else
-             *      RoundD  = (1<< (16 - MSBDen))
-             *      Round   = (1<< (14 + (17 - MSBDen))
-             *      Score   = (num * div_lookup[(DenAbs + RoundD )>>(17 - MSBDen)]*sign(Denominator) + Round)
-             *                  >> ((15 + (17 - MSBDen))
-             */
-
-            int32_t kh_shift = 0;
-            int32_t kv_shift = 0;
-            int32_t kd_shift = 0;
-
-            uint32_t abs_oh = abs(oh);
-            uint32_t abs_ov = abs(ov);
-            uint32_t abs_od = abs(od);
-
-            int8_t kh_sign = (oh < 0 ? -1 : 1);
-            int8_t kv_sign = (ov < 0 ? -1 : 1);
-            int8_t kd_sign = (od < 0 ? -1 : 1);
-
-            uint16_t kh_msb = (abs_oh < (32768) ? abs_oh : get_best15_from32(abs_oh, &kh_shift));
-            uint16_t kv_msb = (abs_ov < (32768) ? abs_ov : get_best15_from32(abs_ov, &kv_shift));
-            uint16_t kd_msb = (abs_od < (32768) ? abs_od : get_best15_from32(abs_od, &kd_shift));
-
-            int64_t tmp_kh = (oh == 0) ? 32768 : (((int64_t)adm_div_lookup[kh_msb + 32768] * th)*(kh_sign) +
-                (1 << (14 + kh_shift))) >> (15 + kh_shift);
-            int64_t tmp_kv = (ov == 0) ? 32768 : (((int64_t)adm_div_lookup[kv_msb + 32768] * tv)*(kv_sign) +
-                (1 << (14 + kv_shift))) >> (15 + kv_shift);
-            int64_t tmp_kd = (od == 0) ? 32768 : (((int64_t)adm_div_lookup[kd_msb + 32768] * td)*(kd_sign) +
-                (1 << (14 + kd_shift))) >> (15 + kd_shift);
-
-            int64_t kh = tmp_kh < 0 ? 0 : (tmp_kh > 32768 ? 32768 : tmp_kh);
-            int64_t kv = tmp_kv < 0 ? 0 : (tmp_kv > 32768 ? 32768 : tmp_kv);
-            int64_t kd = tmp_kd < 0 ? 0 : (tmp_kd > 32768 ? 32768 : tmp_kd);
-
-            rst_h = ((kh * oh) + 16384) >> 15;
-            rst_v = ((kv * ov) + 16384) >> 15;
-            rst_d = ((kd * od) + 16384) >> 15;
-
-            const float rst_h_f = ((float)kh / 32768) * ((float)oh / 64);
-            const float rst_v_f = ((float)kv / 32768) * ((float)ov / 64);
-            const float rst_d_f = ((float)kd / 32768) * ((float)od / 64);
-
-            if (angle_flag && (rst_h_f > 0.)) rst_h = MIN((rst_h * adm_enhn_gain_limit), th);
-            if (angle_flag && (rst_h_f < 0.)) rst_h = MAX((rst_h * adm_enhn_gain_limit), th);
-
-            if (angle_flag && (rst_v_f > 0.)) rst_v = MIN(rst_v * adm_enhn_gain_limit, tv);
-            if (angle_flag && (rst_v_f < 0.)) rst_v = MAX(rst_v * adm_enhn_gain_limit, tv);
-
-            if (angle_flag && (rst_d_f > 0.)) rst_d = MIN(rst_d * adm_enhn_gain_limit, td);
-            if (angle_flag && (rst_d_f < 0.)) rst_d = MAX(rst_d * adm_enhn_gain_limit, td);
-
-            r->band_h[i * stride + j] = rst_h;
-            r->band_v[i * stride + j] = rst_v;
-            r->band_d[i * stride + j] = rst_d;
-
-            a->band_h[i * stride + j] = th - rst_h;
-            a->band_v[i * stride + j] = tv - rst_v;
-            a->band_d[i * stride + j] = td - rst_d;
+        for (int b = 0; b < 3; b++) {
+            const int64_t k = adm_decouple_k_s123(o[b], t[b], adm_div_lookup);
+            const int32_t rst = adm_decouple_rst(o[b], t[b], k, angle_flag, adm_enhn_gain_limit);
+            r_band[b][dst_row * stride + j] = rst;
+            a_band[b][dst_row * stride + j] = t[b] - rst;
         }
     }
 }
 
-void adm_csf(AdmBuffer *buf, int w, int h, int stride,
-                    double adm_norm_view_dist, int adm_ref_display_height, int adm_csf_mode, double adm_csf_scale,
-                    double adm_csf_diag_scale, bool measure_aim)
+float adm_csf_den_scale_finish(uint64_t accum_h, uint64_t accum_v, uint64_t accum_d, int32_t shift_accum, int w, int h,
+        const AdmCsf *csf)
 {
-    adm_dwt_band_t *src;
-    adm_dwt_band_t *dst;
-    adm_dwt_band_t *flt;
+    const float *const rfactor = csf->factor;
 
-    if (measure_aim) {
-        src = &buf->decouple_r;
-        dst = &buf->csf_f;
-        flt = &buf->csf_a;
-    } else {
-        src = &buf->decouple_a;
-        dst = &buf->csf_a;
-        flt = &buf->csf_f;
-    }
-
-    const int16_t *src_angles[3] = { src->band_h, src->band_v, src->band_d };
-    int16_t *dst_angles[3] = { dst->band_h, dst->band_v, dst->band_d };
-    int16_t *flt_angles[3] = { flt->band_h, flt->band_v, flt->band_d };
-
-    // for ADM: scales goes from 0 to 3 but in noise floor paper, it goes from
-    // 1 to 4 (from finest scale to coarsest scale).
-    // 0 is scale zero passed to dwt_quant_step
-    float factor1, factor2;
-	if (adm_csf_mode == ADM_CSF_MODE_BARTEN) {
-	    factor1 = barten_csf(0, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM, adm_csf_scale);
-	    factor2 = barten_csf(0, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM, adm_csf_diag_scale);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND) {
-	    factor1 = barten_watson_blend_csf(0, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf(0, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND_MAE) {
-	    factor1 = barten_watson_blend_csf_mae(0, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf_mae(0, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else {
-	    factor1 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], 0, 1, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], 0, 2, adm_norm_view_dist, adm_ref_display_height);
-	}
-	const float rfactor1[3] = { factor1, factor1, factor2 };
-
-    /**
-     * rfactor is converted to fixed-point for scale0 and stored in i_rfactor
-     * multiplied by 2^21 for rfactor[0,1] and by 2^23 for rfactor[2].
-     * For adm_norm_view_dist 3.0 and adm_ref_display_height 1080,
-     * i_rfactor is around { 36453,36453,49417 } for ADM_CSF_MODE_WATSON97
-     */
-    uint16_t i_rfactor[3];
-    if (fabs(adm_norm_view_dist * adm_ref_display_height - DEFAULT_ADM_NORM_VIEW_DIST * DEFAULT_ADM_REF_DISPLAY_HEIGHT) < 1.0e-8 &&
-            adm_csf_mode == ADM_CSF_MODE_WATSON97) {
-        i_rfactor[0] = 36453;
-        i_rfactor[1] = 36453;
-        i_rfactor[2] = 49417;
-    }
-    else {
-        const double pow2_21 = pow(2, 21);
-        const double pow2_23 = pow(2, 23);
-        i_rfactor[0] = (uint16_t) (rfactor1[0] * pow2_21);
-        i_rfactor[1] = (uint16_t) (rfactor1[1] * pow2_21);
-        i_rfactor[2] = (uint16_t) (rfactor1[2] * pow2_23);
-    }
-
-    /**
-     * Shifts pending from previous stage is 6
-     * hence variables multiplied by i_rfactor[0,1] has to be shifted by 21+6=27 to convert
-     * into floating-point. But shifted by 15 to make it Q16
-     * and variables multiplied by i_factor[2] has to be shifted by 23+6=29 to convert into
-     * floating-point. But shifted by 17 to make it Q16
-     * Hence remaining shifts after shifting by i_shifts is 12 to make it equivalent to
-     * floating-point
-     */
-    uint8_t i_shifts[3] = { 15,15,17 };
-    uint16_t i_shiftsadd[3] = { 16384, 16384, 65535 };
-    uint16_t FIX_ONE_BY_30 = 4369; //(1/30)*2^17
-    /* The computation of the csf values is not required for the regions which
-     *lie outside the frame borders
-     */
-    int left = w * ADM_BORDER_FACTOR - 0.5 - 1; // -1 for filter tap
-    int top = h * ADM_BORDER_FACTOR - 0.5 - 1;
-    int right = w - left + 2; // +2 for filter tap
-    int bottom = h - top + 2;
-
-    if (left < 0) {
-        left = 0;
-    }
-    if (right > w) {
-        right = w;
-    }
-    if (top < 0) {
-        top = 0;
-    }
-    if (bottom > h) {
-        bottom = h;
-    }
-
-    for (int theta = 0; theta < 3; ++theta) {
-        const int16_t *src_ptr = src_angles[theta];
-        int16_t *dst_ptr = dst_angles[theta];
-        int16_t *flt_ptr = flt_angles[theta];
-
-        for (int i = top; i < bottom; ++i) {
-            int src_offset = i * stride;
-            int dst_offset = i * stride;
-
-            for (int j = left; j < right; ++j) {
-                int32_t dst_val = i_rfactor[theta] * (int32_t)src_ptr[src_offset + j];
-                int16_t i16_dst_val = ((int16_t)((dst_val + i_shiftsadd[theta]) >> i_shifts[theta]));
-                dst_ptr[dst_offset + j] = i16_dst_val;
-                flt_ptr[dst_offset + j] = ((int16_t)(((FIX_ONE_BY_30 * abs((int32_t)i16_dst_val))
-                    + 2048) >> 12));
-            }
-        }
-    }
-}
-
-void i4_adm_csf(AdmBuffer *buf, int scale, int w, int h, int stride,
-                       double adm_norm_view_dist, int adm_ref_display_height, int adm_csf_mode, double adm_csf_scale,
-                       double adm_csf_diag_scale, bool measure_aim)
-{
-    i4_adm_dwt_band_t *src;
-    i4_adm_dwt_band_t *dst;
-    i4_adm_dwt_band_t *flt;
-
-    if (measure_aim) {
-        src = &buf->i4_decouple_r;
-        dst = &buf->i4_csf_f;
-        flt = &buf->i4_csf_a;
-    } else {
-        src = &buf->i4_decouple_a;
-        dst = &buf->i4_csf_a;
-        flt = &buf->i4_csf_f;
-    }
-
-    const int32_t *src_angles[3] = { src->band_h, src->band_v, src->band_d };
-    int32_t *dst_angles[3] = { dst->band_h, dst->band_v, dst->band_d };
-    int32_t *flt_angles[3] = { flt->band_h, flt->band_v, flt->band_d };
-
-    // for ADM: scales goes from 0 to 3 but in noise floor paper, it goes from
-    // 1 to 4 (from finest scale to coarsest scale).
-    float factor1, factor2;
-	if (adm_csf_mode == ADM_CSF_MODE_BARTEN) {
-	    factor1 = barten_csf(scale, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM,
-	        adm_csf_scale);
-	    factor2 = barten_csf(scale, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM,
-	        adm_csf_diag_scale);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND) {
-	    factor1 = barten_watson_blend_csf(scale, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf(scale, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND_MAE) {
-	    factor1 = barten_watson_blend_csf_mae(scale, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf_mae(scale, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else {
-	    factor1 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 1, adm_norm_view_dist,
-	        adm_ref_display_height);
-	    factor2 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 2, adm_norm_view_dist,
-	        adm_ref_display_height);
-	}
-	const float rfactor1[3] = { factor1, factor1, factor2 };
-
-    //i_rfactor in fixed-point
-    const double pow2_32 = pow(2, 32);
-    const uint32_t i_rfactor[3] = { (uint32_t)(rfactor1[0] * pow2_32),
-                                    (uint32_t)(rfactor1[1] * pow2_32),
-                                    (uint32_t)(rfactor1[2] * pow2_32) };
-
-    const uint32_t FIX_ONE_BY_30 = 143165577;
-    const uint32_t shift_dst[3] = { 28, 28, 28 };
-    const uint32_t shift_flt[3] = { 32, 32, 32 };
-    int32_t add_bef_shift_dst[3], add_bef_shift_flt[3];
-
-    for (unsigned idx = 0; idx < 3; ++idx) {
-        add_bef_shift_dst[idx] = (1u << (shift_dst[idx] - 1));
-        add_bef_shift_flt[idx] = (1u << (shift_flt[idx] - 1));
-    }
-
-    /* The computation of the csf values is not required for the regions
-     * which lie outside the frame borders
-     */
-    int left = w * ADM_BORDER_FACTOR - 0.5 - 1; // -1 for filter tap
-    int top = h * ADM_BORDER_FACTOR - 0.5 - 1;
-    int right = w - left + 2; // +2 for filter tap
-    int bottom = h - top + 2;
-
-    if (left < 0) {
-        left = 0;
-    }
-    if (right > w) {
-        right = w;
-    }
-    if (top < 0) {
-        top = 0;
-    }
-    if (bottom > h) {
-        bottom = h;
-    }
-
-    for (int theta = 0; theta < 3; ++theta)
-    {
-        const int32_t *src_ptr = src_angles[theta];
-        int32_t *dst_ptr = dst_angles[theta];
-        int32_t *flt_ptr = flt_angles[theta];
-
-        for (int i = top; i < bottom; ++i)
-        {
-            int src_offset = i * stride;
-            int dst_offset = i * stride;
-
-            for (int j = left; j < right; ++j)
-            {
-                int32_t dst_val = (int32_t)(((i_rfactor[theta] * (int64_t)src_ptr[src_offset + j]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                dst_ptr[dst_offset + j] = dst_val;
-                flt_ptr[dst_offset + j] = (int32_t)((((int64_t)FIX_ONE_BY_30 * abs(dst_val)) +
-                    add_bef_shift_flt[scale - 1]) >> shift_flt[scale - 1]);
-            }
-        }
-    }
-}
-
-float adm_csf_den_scale(const adm_dwt_band_t *src, int w, int h,
-                               int src_stride,
-                               double adm_norm_view_dist, int adm_ref_display_height, int adm_csf_mode,
-                               double adm_csf_scale, double adm_csf_diag_scale, double adm_noise_weight)
-{
-    // for ADM: scales goes from 0 to 3 but in noise floor paper, it goes from
-    // 1 to 4 (from finest scale to coarsest scale).
-    float factor1, factor2;
-	if (adm_csf_mode == ADM_CSF_MODE_BARTEN) {
-	    factor1 = barten_csf(0, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM, adm_csf_scale);
-	    factor2 = barten_csf(0, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM, adm_csf_diag_scale);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND) {
-	    factor1 = barten_watson_blend_csf(0, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf(0, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND_MAE) {
-	    factor1 = barten_watson_blend_csf_mae(0, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf_mae(0, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else {
-	    factor1 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], 0, 1, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], 0, 2, adm_norm_view_dist, adm_ref_display_height);
-	}
-	const float rfactor[3] = { factor1, factor1, factor2 };
-
-    uint64_t accum_h = 0, accum_v = 0, accum_d = 0;
-
-    /* The computation of the denominator scales is not required for the regions
-     * which lie outside the frame borders
-     */
     const int left = w * ADM_BORDER_FACTOR - 0.5;
     const int top = h * ADM_BORDER_FACTOR - 0.5;
     const int right = w - left;
     const int bottom = h - top;
 
-    int32_t shift_accum = (int32_t)ceil(log2((bottom - top)*(right - left)) - 20);
-    shift_accum = shift_accum > 0 ? shift_accum : 0;
-    int32_t add_shift_accum =
-        shift_accum > 0 ? (1 << (shift_accum - 1)) : 0;
-
-    /**
-     * The rfactor is multiplied at the end after cubing
-     * Because d+ = (a[i]^3)*(r^3)
-     * is equivalent to d+=a[i]^3 and d=d*(r^3)
-     */
-    int16_t *src_h = src->band_h + top * src_stride;
-    int16_t *src_v = src->band_v + top * src_stride;
-    int16_t *src_d = src->band_d + top * src_stride;
-    for (int i = top; i < bottom; ++i) {
-        uint64_t accum_inner_h = 0;
-        uint64_t accum_inner_v = 0;
-        uint64_t accum_inner_d = 0;
-        for (int j = left; j < right; ++j) {
-            uint16_t h = (uint16_t)abs(src_h[j]);
-            uint16_t v = (uint16_t)abs(src_v[j]);
-            uint16_t d = (uint16_t)abs(src_d[j]);
-
-            uint64_t val = ((uint64_t)h * h) * h;
-            accum_inner_h += val;
-            val = ((uint64_t)v * v) * v;
-            accum_inner_v += val;
-            val = ((uint64_t)d * d) * d;
-            accum_inner_d += val;
-        }
-        /**
-         * max_value of h^3, v^3, d^3 is 1.205624776 * —10^13
-         * accum_h can hold till 1.844674407 * —10^19
-         * accum_h's maximum is reached when it is 2^20 * max(h^3)
-         * Therefore the accum_h,v,d is shifted based on width and height subtracted by 20
-         */
-        accum_h += (accum_inner_h + add_shift_accum) >> shift_accum;
-        accum_v += (accum_inner_v + add_shift_accum) >> shift_accum;
-        accum_d += (accum_inner_d + add_shift_accum) >> shift_accum;
-        src_h += src_stride;
-        src_v += src_stride;
-        src_d += src_stride;
-    }
     /**
      * rfactor is multiplied after cubing
      * accum_h,v,d is converted to floating-point for score calculation
@@ -1394,103 +435,96 @@ float adm_csf_den_scale(const adm_dwt_band_t *src, int w, int h,
     double csf_v = (double)(accum_v / shift_csf) * pow(rfactor[1], 3);
     double csf_d = (double)(accum_d / shift_csf) * pow(rfactor[2], 3);
 
-    // TODO: if we integrate adm_p_norm, adm_p_norm=3.0f here
-    // This would mean:
     // float powf_add = powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / adm_p_norm);
     // float den_scale_h = powf(csf_h, 1.0f / adm_p_norm) + powf_add;
     // float den_scale_v = powf(csf_v, 1.0f / adm_p_norm) + powf_add;
     // float den_scale_d = powf(csf_d, 1.0f / adm_p_norm) + powf_add;
-    float powf_add = powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / 3.0f);
+    float powf_add = powf((bottom - top) * (right - left) * csf->noise_weight, 1.0f / 3.0f);
     float den_scale_h = powf(csf_h, 1.0f / 3.0f) + powf_add;
     float den_scale_v = powf(csf_v, 1.0f / 3.0f) + powf_add;
     float den_scale_d = powf(csf_d, 1.0f / 3.0f) + powf_add;
 
     return (den_scale_h + den_scale_v + den_scale_d);
-
 }
 
-float adm_csf_den_s123(const i4_adm_dwt_band_t *src, int scale, int w, int h,
-                              int src_stride,
-                              double adm_norm_view_dist, int adm_ref_display_height, int adm_csf_mode,
-                              double adm_csf_scale, double adm_csf_diag_scale, double adm_noise_weight)
+void adm_csf_den_scale_row(const adm_dwt_band_t *src, int row, int left, int right, int src_stride, uint64_t out[3])
 {
-    // for ADM: scales goes from 0 to 3 but in noise floor paper, it goes from
-    // 1 to 4 (from finest scale to coarsest scale).
-    float factor1, factor2;
-	if (adm_csf_mode == ADM_CSF_MODE_BARTEN) {
-	    factor1 = barten_csf(scale, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM,
-	        adm_csf_scale);
-	    factor2 = barten_csf(scale, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM,
-	        adm_csf_diag_scale);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND) {
-	    factor1 = barten_watson_blend_csf(scale, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf(scale, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND_MAE) {
-	    factor1 = barten_watson_blend_csf_mae(scale, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf_mae(scale, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else {
-	    factor1 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 1, adm_norm_view_dist,
-	        adm_ref_display_height);
-	    factor2 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 2, adm_norm_view_dist,
-	        adm_ref_display_height);
-	}
-	const float rfactor[3] = { factor1, factor1, factor2 };
+    const int16_t *src_h = src->band_h + row * src_stride;
+    const int16_t *src_v = src->band_v + row * src_stride;
+    const int16_t *src_d = src->band_d + row * src_stride;
 
-    uint64_t accum_h = 0, accum_v = 0, accum_d = 0;
+    uint64_t accum_inner_h = 0;
+    uint64_t accum_inner_v = 0;
+    uint64_t accum_inner_d = 0;
+    for (int j = left; j < right; ++j) {
+        uint16_t h = (uint16_t)abs(src_h[j]);
+        uint16_t v = (uint16_t)abs(src_v[j]);
+        uint16_t d = (uint16_t)abs(src_d[j]);
+
+        uint64_t val = ((uint64_t)h * h) * h;
+        accum_inner_h += val;
+        val = ((uint64_t)v * v) * v;
+        accum_inner_v += val;
+        val = ((uint64_t)d * d) * d;
+        accum_inner_d += val;
+    }
+
+    out[0] = accum_inner_h;
+    out[1] = accum_inner_v;
+    out[2] = accum_inner_d;
+}
+
+void adm_csf_den_s123_row(const i4_adm_dwt_band_t *src, int scale, int row, int left, int right, int src_stride,
+        uint32_t shift_cub, uint64_t out[3])
+{
+    const int32_t *src_h = src->band_h + row * src_stride;
+    const int32_t *src_v = src->band_v + row * src_stride;
+    const int32_t *src_d = src->band_d + row * src_stride;
+    const uint32_t add_shift_cub = 1u << (shift_cub - 1);
     const uint32_t shift_sq[3] = { 31, 30, 31 };
-    const uint32_t accum_convert_float[3] = { 32, 27, 23 };
     const uint32_t add_shift_sq[3] =
         { 1u << shift_sq[0], 1u << shift_sq[1], 1u << shift_sq[2] };
 
-    /* The computation of the denominator scales is not required for the regions
-     * which lie outside the frame borders
-     */
+    uint64_t accum_inner_h = 0;
+    uint64_t accum_inner_v = 0;
+    uint64_t accum_inner_d = 0;
+    for (int j = left; j < right; ++j)
+    {
+        uint32_t h = (uint32_t)abs(src_h[j]);
+        uint32_t v = (uint32_t)abs(src_v[j]);
+        uint32_t d = (uint32_t)abs(src_d[j]);
+
+        uint64_t val = ((((((uint64_t)h * h) + add_shift_sq[scale - 1]) >>
+            shift_sq[scale - 1]) * h) + add_shift_cub) >> shift_cub;
+
+        accum_inner_h += val;
+
+        val = ((((((uint64_t)v * v) + add_shift_sq[scale - 1]) >>
+            shift_sq[scale - 1]) * v) + add_shift_cub) >> shift_cub;
+        accum_inner_v += val;
+
+        val = ((((((uint64_t)d * d) + add_shift_sq[scale - 1]) >>
+            shift_sq[scale - 1]) * d) + add_shift_cub) >> shift_cub;
+        accum_inner_d += val;
+    }
+
+    out[0] = accum_inner_h;
+    out[1] = accum_inner_v;
+    out[2] = accum_inner_d;
+}
+
+float adm_csf_den_s123_finish(uint64_t accum_h, uint64_t accum_v, uint64_t accum_d, int scale, uint32_t shift_accum,
+        uint32_t shift_cub, int w, int h,
+        const AdmCsf *csf)
+{
+    const float *const rfactor = csf->factor;
+
+    const uint32_t accum_convert_float[3] = { 32, 27, 23 };
     const int left = w * ADM_BORDER_FACTOR - 0.5;
     const int top = h * ADM_BORDER_FACTOR - 0.5;
     const int right = w - left;
     const int bottom = h - top;
 
-    uint32_t shift_cub = (uint32_t)ceil(log2(right - left));
-    uint32_t add_shift_cub = (uint32_t)pow(2, (shift_cub - 1));
-    uint32_t shift_accum = (uint32_t)ceil(log2(bottom - top));
-    uint32_t add_shift_accum = (uint32_t)pow(2, (shift_accum - 1));
-
-    int32_t *src_h = src->band_h + top * src_stride;
-    int32_t *src_v = src->band_v + top * src_stride;
-    int32_t *src_d = src->band_d + top * src_stride;
-    for (int i = top; i < bottom; ++i)
-    {
-        uint64_t accum_inner_h = 0;
-        uint64_t accum_inner_v = 0;
-        uint64_t accum_inner_d = 0;
-        for (int j = left; j < right; ++j)
-        {
-            uint32_t h = (uint32_t)abs(src_h[j]);
-            uint32_t v = (uint32_t)abs(src_v[j]);
-            uint32_t d = (uint32_t)abs(src_d[j]);
-
-            uint64_t val = ((((((uint64_t)h * h) + add_shift_sq[scale - 1]) >>
-                shift_sq[scale - 1]) * h) + add_shift_cub) >> shift_cub;
-
-            accum_inner_h += val;
-
-            val = ((((((uint64_t)v * v) + add_shift_sq[scale - 1]) >>
-                shift_sq[scale - 1]) * v) + add_shift_cub) >> shift_cub;
-            accum_inner_v += val;
-
-            val = ((((((uint64_t)d * d) + add_shift_sq[scale - 1]) >>
-                shift_sq[scale - 1]) * d) + add_shift_cub) >> shift_cub;
-            accum_inner_d += val;
-        }
-
-        accum_h += (accum_inner_h + add_shift_accum) >> shift_accum;
-        accum_v += (accum_inner_v + add_shift_accum) >> shift_accum;
-        accum_d += (accum_inner_d + add_shift_accum) >> shift_accum;
-
-        src_h += src_stride;
-        src_v += src_stride;
-        src_d += src_stride;
-    }
     /**
      * All the results are converted to floating-point to calculate the scores
      * For all scales the final shift is 3*shifts from dwt - total shifts done here
@@ -1500,13 +534,7 @@ float adm_csf_den_s123(const i4_adm_dwt_band_t *src, int scale, int w, int h,
     double csf_v = (double)(accum_v / shift_csf) * pow(rfactor[1], 3);
     double csf_d = (double)(accum_d / shift_csf) * pow(rfactor[2], 3);
 
-    // TODO: if we integrate adm_p_norm, adm_p_norm=3.0f here
-    // This would mean:
-    // float powf_add = powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / adm_p_norm);
-    // float den_scale_h = powf(csf_h, 1.0f / adm_p_norm) + powf_add;
-    // float den_scale_v = powf(csf_v, 1.0f / adm_p_norm) + powf_add;
-    // float den_scale_d = powf(csf_d, 1.0f / adm_p_norm) + powf_add;
-    float powf_add = powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / 3.0f);
+    float powf_add = powf((bottom - top) * (right - left) * csf->noise_weight, 1.0f / 3.0f);
     float den_scale_h = powf(csf_h, 1.0f / 3.0f) + powf_add;
     float den_scale_v = powf(csf_v, 1.0f / 3.0f) + powf_add;
     float den_scale_d = powf(csf_d, 1.0f / 3.0f) + powf_add;
@@ -1514,63 +542,91 @@ float adm_csf_den_s123(const i4_adm_dwt_band_t *src, int scale, int w, int h,
     return (den_scale_h + den_scale_v + den_scale_d);
 }
 
-float adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
-                    double adm_norm_view_dist, int adm_ref_display_height, int adm_csf_mode,
-                    double adm_csf_scale, double adm_csf_diag_scale, double adm_noise_weight, bool measure_aim)
+static void adm_cm_row_csf(int32_t *sum_dst, int32_t *cen_dst, int16_t *const dec[3], const uint16_t rfactor[3],
+                           int row, int stride, int col0, int n,
+                           const int32_t *t_a, const int32_t *t_b, int32_t *t_dst)
 {
-    adm_dwt_band_t *src;
-    adm_dwt_band_t *csf_f;
-    adm_dwt_band_t *csf_a;
-
-    if (measure_aim) {
-        src = &buf->decouple_a;
-        csf_f = &buf->csf_a;
-        csf_a = &buf->csf_f;
-    } else {
-        src = &buf->decouple_r;
-        csf_f = &buf->csf_f;
-        csf_a = &buf->csf_a;
+    static const int32_t add_k[3] = { 16384, 16384, 65535 };
+    static const int shift_k[3] = { 15, 15, 17 };
+    const size_t off = (size_t)row * stride + col0;
+    for (int p = 0; p < n; p++) {
+        int32_t sum = 0, cen = 0;
+        for (int b = 0; b < 3; b++) {
+            const int32_t dst_val = rfactor[b] * (int32_t)dec[b][off + p];
+            const int32_t a = abs((int32_t)(int16_t)((dst_val + add_k[b]) >> shift_k[b]));
+            const int32_t m1 = ONE_BY_30 * a;
+            const int16_t flt = (int16_t)((m1 + 2048) >> 12);
+            sum += flt;
+            cen += (int16_t)(((2 * m1) + 2048) >> 12) - flt;
+        }
+        sum_dst[p] = sum;
+        if (cen_dst)
+            cen_dst[p] = cen;
+        if (t_dst)
+            t_dst[p] = t_a[p] + t_b[p] + sum;
     }
+}
 
-    // for ADM: scales goes from 0 to 3 but in noise floor paper, it goes from
-    // 1 to 4 (from finest scale to coarsest scale).
-    // 0 is scale zero passed to dwt_quant_step
-    float factor1, factor2;
-	if (adm_csf_mode == ADM_CSF_MODE_BARTEN) {
-	    factor1 = barten_csf(0, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM, adm_csf_scale);
-	    factor2 = barten_csf(0, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM, adm_csf_diag_scale);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND) {
-	    factor1 = barten_watson_blend_csf(0, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf(0, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND_MAE) {
-	    factor1 = barten_watson_blend_csf_mae(0, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf_mae(0, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else {
-	    factor1 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], 0, 1, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], 0, 2, adm_norm_view_dist, adm_ref_display_height);
-	}
-	const float rfactor1[3] = { factor1, factor1, factor2 };
+static void adm_cm_row_csf_edge(int32_t *sum_dst, int32_t *cen_dst, int16_t *const dec[3], const uint16_t rfactor[3],
+                                int row, int stride, int start_col, int n_t, bool pad_l, bool pad_r,
+                                const int32_t *t_a, const int32_t *t_b, int32_t *t_dst)
+{
+    const int l = pad_l, r = pad_r;
+    adm_cm_row_csf(sum_dst + l, cen_dst ? cen_dst + l : NULL, dec, rfactor, row, stride, start_col - 1 + l,
+                   n_t - l - r, t_a ? t_a + l : NULL, t_b ? t_b + l : NULL, t_dst ? t_dst + l : NULL);
+    if (pad_l) {
+        sum_dst[0] = sum_dst[2];
+        if (cen_dst) cen_dst[0] = cen_dst[2];
+        if (t_dst) t_dst[0] = t_dst[2];
+    }
+    if (pad_r) {
+        sum_dst[n_t - 1] = sum_dst[n_t - 2];
+        if (cen_dst) cen_dst[n_t - 1] = cen_dst[n_t - 2];
+        if (t_dst) t_dst[n_t - 1] = t_dst[n_t - 2];
+    }
+}
 
-    /**
-     * rfactor is converted to fixed-point for scale0 and stored in i_rfactor
-     * multiplied by 2^21 for rfactor[0,1] and by 2^23 for rfactor[2].
-     * For adm_norm_view_dist 3.0 and adm_ref_display_height 1080,
-     * i_rfactor is around { 36453,36453,49417 } for ADM_CSF_MODE_WATSON97
-     */
-    uint16_t i_rfactor[3];
-    if (fabs(adm_norm_view_dist * adm_ref_display_height - DEFAULT_ADM_NORM_VIEW_DIST * DEFAULT_ADM_REF_DISPLAY_HEIGHT) < 1.0e-8 &&
-        adm_csf_mode == ADM_CSF_MODE_WATSON97) {
-        i_rfactor[0] = 36453;
-        i_rfactor[1] = 36453;
-        i_rfactor[2] = 49417;
+static void i4_adm_cm_row_csf(int32_t *sum_dst, int32_t *cen_dst, int32_t *const dec[3], const uint32_t rfactor[3],
+                              int32_t add_dst, int32_t add_flt, int row, int stride, int col0, int n)
+{
+    const size_t off = (size_t)row * stride + col0;
+    for (int p = 0; p < n; p++) {
+        int32_t sum = 0, cen = 0;
+        for (int b = 0; b < 3; b++) {
+            const int32_t dst_val = (int32_t)(((rfactor[b] * (int64_t)dec[b][off + p]) + add_dst) >> 28);
+            const int32_t a = abs(dst_val);
+            const int32_t flt = (int32_t)((((int64_t)143165577 * a) + add_flt) >> 32);
+            sum += flt;
+            cen += (int32_t)((((int64_t)I4_ONE_BY_15 * a) + add_flt) >> 32) - flt;
+        }
+        sum_dst[p] = sum;
+        if (cen_dst)
+            cen_dst[p] = cen;
     }
-    else {
-        const double pow2_21 = pow(2, 21);
-        const double pow2_23 = pow(2, 23);
-        i_rfactor[0] = (uint16_t) (rfactor1[0] * pow2_21);
-        i_rfactor[1] = (uint16_t) (rfactor1[1] * pow2_21);
-        i_rfactor[2] = (uint16_t) (rfactor1[2] * pow2_23);
+}
+
+static void i4_adm_cm_row_csf_edge(int32_t *sum_dst, int32_t *cen_dst, int32_t *const dec[3], const uint32_t rfactor[3],
+                                   int32_t add_dst, int32_t add_flt, int row, int stride, int start_col, int n_t,
+                                   bool pad_l, bool pad_r)
+{
+    const int l = pad_l, r = pad_r;
+    i4_adm_cm_row_csf(sum_dst + l, cen_dst ? cen_dst + l : NULL, dec, rfactor, add_dst, add_flt, row, stride,
+                      start_col - 1 + l, n_t - l - r);
+    if (pad_l) {
+        sum_dst[0] = sum_dst[2];
+        if (cen_dst) cen_dst[0] = cen_dst[2];
     }
+    if (pad_r) {
+        sum_dst[n_t - 1] = sum_dst[n_t - 2];
+        if (cen_dst) cen_dst[n_t - 1] = cen_dst[n_t - 2];
+    }
+}
+
+void adm_dwt_decouple_cm(AdmBuffer *buf, int w, int h, int src_stride, const AdmCsf *const csf[2], int n_vd,
+        float num[2], float aim[2])
+{
+    const int np = 2 * n_vd;
+    const uint16_t *const i_rfactor[2] = { csf[0]->i_rfactor, csf[n_vd - 1]->i_rfactor };
 
     const int32_t shift_xhsq = 29;
     const int32_t shift_xvsq = 29;
@@ -1595,9 +651,6 @@ float adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
     const int32_t shift_xvsub = 10;
     const int32_t shift_xdsub = 12;
 
-    int16_t *angles[3] = { csf_a->band_h, csf_a->band_v, csf_a->band_d };
-    int16_t *flt_angles[3] = { csf_f->band_h, csf_f->band_v, csf_f->band_d };
-
     /* The computation of the scales is not required for the regions which lie
      * outside the frame borders
      */
@@ -1606,368 +659,151 @@ float adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
     int right = w - left;
     int bottom = h - top;
 
-    const int start_col = (left > 1) ? left : 1;
-    const int end_col = (right < (w - 1)) ? right : (w - 1);
-    const int start_row = (top > 1) ? top : 1;
-    const int end_row = (bottom < (h - 1)) ? bottom : (h - 1);
+    const bool edge_c = left <= 0, edge_r = top <= 0;
+    const int start_col = edge_c ? 0 : left;
+    const int end_col = edge_c ? w : right;
+    const int start_row = edge_r ? 0 : top;
+    const int end_row = edge_r ? h : bottom;
 
-    int i, j;
-    int64_t val;
+    const adm_dwt_band_t *const x_src[2] = { &buf->decouple_r, &buf->decouple_a };
+    const adm_dwt_band_t *const csf_src[2] = { &buf->decouple_a, &buf->decouple_r };
+    int16_t *const csf_dec[2][3] = {
+        { csf_src[0]->band_h, csf_src[0]->band_v, csf_src[0]->band_d },
+        { csf_src[1]->band_h, csf_src[1]->band_v, csf_src[1]->band_d },
+    };
+
     int32_t xh, xv, xd, thr;
     int32_t xh_sq, xv_sq, xd_sq;
-    int64_t accum_h = 0, accum_v = 0, accum_d = 0;
-    int64_t accum_inner_h = 0, accum_inner_v = 0, accum_inner_d = 0;
+    int64_t val;
+    int64_t accum[4][3] = { { 0 } };
 
-    /* i=0,j=0 */
-    if ((top <= 0) && (left <= 0))
-    {
-        xh = (int32_t)src->band_h[0] * i_rfactor[0];
-        xv = (int32_t)src->band_v[0] * i_rfactor[1];
-        xd = (int32_t)src->band_d[0] * i_rfactor[2];
-        ADM_CM_THRESH_S_0_0(angles, flt_angles, csf_a_stride, &thr, w, h, 0, 0);
-
-        //thr is shifted to make it's Q format equivalent to xh,xv,xd
-
-        /**
-         * max value of xh_sq and xv_sq is 1301381973 and that of xd_sq is 1195806729
-         *
-         * max(val before shift for h and v) is 9.995357299 * —10^17.
-         * 9.995357299 * —10^17 * 2^4 is close to 2^64.
-         * Hence shift is done based on width subtracting 4
-         *
-         * max(val before shift for d) is 1.355006643 * —10^18
-         * 1.355006643 * —10^18 * 2^3 is close to 2^64
-         * Hence shift is done based on width subtracting 3
-         */
-        ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                           add_shift_xhcub, shift_xhcub, accum_inner_h);
-        ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                           add_shift_xvcub, shift_xvcub, accum_inner_v);
-        ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                           add_shift_xdcub, shift_xdcub, accum_inner_d);
-    }
-
-    /* i=0, j */
-    if (top <= 0) {
-        for (j = start_col; j < end_col; ++j) {
-            xh = src->band_h[j] * i_rfactor[0];
-            xv = src->band_v[j] * i_rfactor[1];
-            xd = src->band_d[j] * i_rfactor[2];
-            ADM_CM_THRESH_S_0_J(angles, flt_angles, csf_a_stride, &thr, w, h, 0, j);
-
-            ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                               add_shift_xhcub, shift_xhcub, accum_inner_h);
-            ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                               add_shift_xvcub, shift_xvcub, accum_inner_v);
-            ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                               add_shift_xdcub, shift_xdcub, accum_inner_d);
+    const int n_out = end_col - start_col;
+    const int n_t = n_out + 2;
+    const int n_tp = (n_t + 15) & ~15;
+    int dec_left, dec_right;
+    adm_decouple_cols(w, &dec_left, &dec_right);
+    const int pipe_c0 = buf->dwt_col0 > 0 ? buf->dwt_col0 : 0;
+    const int pipe_c1 = buf->dwt_col1 < w ? buf->dwt_col1 : w;
+    int pipe_in0 = 0, pipe_in1 = 0;
+    dwt2_tap_range(buf->pipe_w, pipe_c0, pipe_c1, &pipe_in0, &pipe_in1);
+#define DEC_ROW(r) do { \
+        adm_pipe_dwt_row(buf, (r), src_stride, pipe_in0, pipe_in1); \
+        adm_decouple_row(buf, ADM_RING_ROW(r), ADM_RING_ROW(r), dec_left, dec_right, src_stride, buf->enhn_gain_limit, buf->div_lookup); \
+        if ((r) >= top && (r) < bottom) { \
+            uint64_t ds[3]; \
+            adm_csf_den_scale_row(&buf->ref_dwt2, ADM_RING_ROW(r), left, right, src_stride, ds); \
+            const uint64_t den_add = buf->den_shift_accum ? (uint64_t)1 << (buf->den_shift_accum - 1) : 0; \
+            for (int dk = 0; dk < 3; dk++) \
+                buf->den_accum[dk] += (ds[dk] + den_add) >> buf->den_shift_accum; \
+        } \
+    } while (0)
+    const int pipe_r0 = buf->dwt_row0 > 0 ? buf->dwt_row0 : 0;
+    const int pipe_r1 = buf->dwt_row1 < h ? buf->dwt_row1 : h;
+    for (int r = pipe_r0; r < start_row - 1; r++)
+        adm_pipe_dwt_row(buf, r, src_stride, pipe_in0, pipe_in1);
+    if (n_out > 0 && end_row > start_row) {
+        int32_t *row_sum[4][3], *t_row[4], *cen_cur[4], *cen_next[4];
+        for (int p = 0; p < np; p++) {
+            int32_t *base = buf->cm_scratch + (size_t)p * 6 * n_tp;
+            row_sum[p][0] = base; row_sum[p][1] = base + n_tp; row_sum[p][2] = base + 2 * n_tp;
+            t_row[p] = base + 3 * n_tp; cen_cur[p] = base + 4 * n_tp; cen_next[p] = base + 5 * n_tp;
         }
-    }
+        if (!edge_r)
+            DEC_ROW(start_row - 1);
+        DEC_ROW(start_row);
+        for (int p = 0; p < np; p++) {
+            if (!edge_r)
+                adm_cm_row_csf_edge(row_sum[p][0], NULL, csf_dec[p & 1], i_rfactor[p >> 1], ADM_RING_ROW(start_row - 1), src_stride,
+                                    start_col, n_t, edge_c, edge_c, NULL, NULL, NULL);
+            adm_cm_row_csf_edge(row_sum[p][1], cen_cur[p], csf_dec[p & 1], i_rfactor[p >> 1], ADM_RING_ROW(start_row), src_stride,
+                                start_col, n_t, edge_c, edge_c, NULL, NULL, NULL);
+        }
 
-    /* i=0,j=w-1 */
-    if ((top <= 0) && (right > (w - 1)))
-    {
-        xh = src->band_h[w - 1] * i_rfactor[0];
-        xv = src->band_v[w - 1] * i_rfactor[1];
-        xd = src->band_d[w - 1] * i_rfactor[2];
-        ADM_CM_THRESH_S_0_W_M_1(angles, flt_angles, csf_a_stride, &thr, w, h, 0, (w - 1));
-
-        ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                           add_shift_xhcub, shift_xhcub, accum_inner_h);
-        ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                           add_shift_xvcub, shift_xvcub, accum_inner_v);
-        ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                           add_shift_xdcub, shift_xdcub, accum_inner_d);
-    }
-    //Shift is done based on height
-    accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-    accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-    accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-
-    if ((left > 0) && (right <= (w - 1))) /* Completely within frame */
-    {
-        for (i = start_row; i < end_row; ++i) {
-            accum_inner_h = 0;
-            accum_inner_v = 0;
-            accum_inner_d = 0;
-            for (j = start_col; j < end_col; ++j) {
-                xh = src->band_h[i * src_stride + j] * i_rfactor[0];
-                xv = src->band_v[i * src_stride + j] * i_rfactor[1];
-                xd = src->band_d[i * src_stride + j] * i_rfactor[2];
-                ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j);
-
-                ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                                   add_shift_xhcub, shift_xhcub, accum_inner_h);
-                ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                                   add_shift_xvcub, shift_xvcub, accum_inner_v);
-                ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                                   add_shift_xdcub, shift_xdcub, accum_inner_d);
+        for (int i = start_row; i < end_row; ++i) {
+            const bool last = edge_r && i == h - 1;
+            if (!last)
+                DEC_ROW(i + 1);
+            int64_t inner[4][3] = { { 0 } };
+            for (int p = 0; p < np; p++) {
+                if (last) {
+                    memcpy(row_sum[p][2], row_sum[p][1], n_t * sizeof(int32_t));
+                    for (int q = 0; q < n_t; q++)
+                        t_row[p][q] = row_sum[p][0][q] + row_sum[p][1][q] + row_sum[p][2][q];
+                } else if (edge_r && i == 0) {
+                    adm_cm_row_csf_edge(row_sum[p][2], cen_next[p], csf_dec[p & 1], i_rfactor[p >> 1], ADM_RING_ROW(i + 1), src_stride,
+                                        start_col, n_t, edge_c, edge_c, NULL, NULL, NULL);
+                    memcpy(row_sum[p][0], row_sum[p][2], n_t * sizeof(int32_t));
+                    for (int q = 0; q < n_t; q++)
+                        t_row[p][q] = row_sum[p][0][q] + row_sum[p][1][q] + row_sum[p][2][q];
+                } else {
+                    adm_cm_row_csf_edge(row_sum[p][2], cen_next[p], csf_dec[p & 1], i_rfactor[p >> 1], ADM_RING_ROW(i + 1), src_stride,
+                                        start_col, n_t, edge_c, edge_c, row_sum[p][0], row_sum[p][1], t_row[p]);
+                }
             }
-            accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-            accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-            accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-        }
-    }
-    else if ((left <= 0) && (right <= (w - 1))) /* Right border within frame, left outside */
-    {
-        for (i = start_row; i < end_row; ++i) {
-            accum_inner_h = 0;
-            accum_inner_v = 0;
-            accum_inner_d = 0;
 
-            /* j = 0 */
-            xh = src->band_h[i * src_stride] * i_rfactor[0];
-            xv = src->band_v[i * src_stride] * i_rfactor[1];
-            xd = src->band_d[i * src_stride] * i_rfactor[2];
-            ADM_CM_THRESH_S_I_0(angles, flt_angles, csf_a_stride, &thr, w, h, i, 0);
+            for (int q = 0; q < n_out; q++) {
+                const int j = start_col + q;
+                for (int p = 0; p < np; p++) {
+                    xh = x_src[p & 1]->band_h[ADM_RING_ROW(i) * src_stride + j] * i_rfactor[p >> 1][0];
+                    xv = x_src[p & 1]->band_v[ADM_RING_ROW(i) * src_stride + j] * i_rfactor[p >> 1][1];
+                    xd = x_src[p & 1]->band_d[ADM_RING_ROW(i) * src_stride + j] * i_rfactor[p >> 1][2];
+                    thr = t_row[p][q] + t_row[p][q + 1] + t_row[p][q + 2] + cen_cur[p][q + 1];
 
-            ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                               add_shift_xhcub, shift_xhcub, accum_inner_h);
-            ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                               add_shift_xvcub, shift_xvcub, accum_inner_v);
-            ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                               add_shift_xdcub, shift_xdcub, accum_inner_d);
-
-            /* j within frame */
-            for (j = start_col; j < end_col; ++j) {
-                xh = src->band_h[i * src_stride + j] * i_rfactor[0];
-                xv = src->band_v[i * src_stride + j] * i_rfactor[1];
-                xd = src->band_d[i * src_stride + j] * i_rfactor[2];
-                ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j);
-
-                ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                                   add_shift_xhcub, shift_xhcub, accum_inner_h);
-                ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                                   add_shift_xvcub, shift_xvcub, accum_inner_v);
-                ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                                   add_shift_xdcub, shift_xdcub, accum_inner_d);
+                    ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
+                                       add_shift_xhcub, shift_xhcub, inner[p][0]);
+                    ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
+                                       add_shift_xvcub, shift_xvcub, inner[p][1]);
+                    ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
+                                       add_shift_xdcub, shift_xdcub, inner[p][2]);
+                }
             }
-            accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-            accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-            accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-        }
-    }
-    else if ((left > 0) && (right > (w - 1))) /* Left border within frame, right outside */
-    {
-        for (i = start_row; i < end_row; ++i) {
-            accum_inner_h = 0;
-            accum_inner_v = 0;
-            accum_inner_d = 0;
-            /* j within frame */
-            for (j = start_col; j < end_col; ++j) {
-                xh = src->band_h[i * src_stride + j] * i_rfactor[0];
-                xv = src->band_v[i * src_stride + j] * i_rfactor[1];
-                xd = src->band_d[i * src_stride + j] * i_rfactor[2];
-                ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j);
 
-                ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                                   add_shift_xhcub, shift_xhcub, accum_inner_h);
-                ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                                   add_shift_xvcub, shift_xvcub, accum_inner_v);
-                ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                                   add_shift_xdcub, shift_xdcub, accum_inner_d);
+            for (int p = 0; p < np; p++) {
+                for (int k = 0; k < 3; k++)
+                    accum[p][k] += (inner[p][k] + add_shift_inner_accum) >> shift_inner_accum;
+
+                int32_t *oldest = row_sum[p][0];
+                row_sum[p][0] = row_sum[p][1];
+                row_sum[p][1] = row_sum[p][2];
+                row_sum[p][2] = oldest;
+                int32_t *done = cen_cur[p];
+                cen_cur[p] = cen_next[p];
+                cen_next[p] = done;
             }
-            /* j = w-1 */
-            xh = src->band_h[i * src_stride + w - 1] * i_rfactor[0];
-            xv = src->band_v[i * src_stride + w - 1] * i_rfactor[1];
-            xd = src->band_d[i * src_stride + w - 1] * i_rfactor[2];
-            ADM_CM_THRESH_S_I_W_M_1(angles, flt_angles, csf_a_stride, &thr, w, h, i, (w - 1));
-
-            ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                               add_shift_xhcub, shift_xhcub, accum_inner_h);
-            ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                               add_shift_xvcub, shift_xvcub, accum_inner_v);
-            ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                               add_shift_xdcub, shift_xdcub, accum_inner_d);
-
-            accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-            accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-            accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-
         }
     }
-    else /* Both borders outside frame */
-    {
-        for (i = start_row; i < end_row; ++i) {
-            accum_inner_h = 0;
-            accum_inner_v = 0;
-            accum_inner_d = 0;
+    for (int r = end_row + 1; r < pipe_r1; r++)
+        adm_pipe_dwt_row(buf, r, src_stride, pipe_in0, pipe_in1);
+#undef DEC_ROW
 
-            /* j = 0 */
-            xh = src->band_h[i * src_stride] * i_rfactor[0];
-            xv = src->band_v[i * src_stride] * i_rfactor[1];
-            xd = src->band_d[i * src_stride] * i_rfactor[2];
-            ADM_CM_THRESH_S_I_0(angles, flt_angles, csf_a_stride, &thr, w, h, i, 0);
+    float score[4];
+    for (int p = 0; p < np; p++) {
+        const double nw = (p & 1) ? 0.0 : csf[p >> 1]->noise_weight;
+        const int64_t accum_h = accum[p][0], accum_v = accum[p][1], accum_d = accum[p][2];
+        float f_accum_h = (float)(accum_h / pow(2, (52 - shift_xhcub - shift_inner_accum)));
+        float f_accum_v = (float)(accum_v / pow(2, (52 - shift_xvcub - shift_inner_accum)));
+        float f_accum_d = (float)(accum_d / pow(2, (57 - shift_xdcub - shift_inner_accum)));
 
-            ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                               add_shift_xhcub, shift_xhcub, accum_inner_h);
-            ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                               add_shift_xvcub, shift_xvcub, accum_inner_v);
-            ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                               add_shift_xdcub, shift_xdcub, accum_inner_d);
+        float num_scale_h = powf(f_accum_h, 1.0f / 3.0f) + powf((bottom - top) *
+                            (right - left) * nw, 1.0f / 3.0f);
+        float num_scale_v = powf(f_accum_v, 1.0f / 3.0f) + powf((bottom - top) *
+                            (right - left) * nw, 1.0f / 3.0f);
+        float num_scale_d = powf(f_accum_d, 1.0f / 3.0f) + powf((bottom - top) *
+                            (right - left) * nw, 1.0f / 3.0f);
 
-            /* j within frame */
-            for (j = start_col; j < end_col; ++j) {
-                xh = src->band_h[i * src_stride + j] * i_rfactor[0];
-                xv = src->band_v[i * src_stride + j] * i_rfactor[1];
-                xd = src->band_d[i * src_stride + j] * i_rfactor[2];
-                ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j);
-
-                ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                                   add_shift_xhcub, shift_xhcub, accum_inner_h);
-                ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                                   add_shift_xvcub, shift_xvcub, accum_inner_v);
-                ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                                   add_shift_xdcub, shift_xdcub, accum_inner_d);
-            }
-            /* j = w-1 */
-            xh = src->band_h[i * src_stride + w - 1] * i_rfactor[0];
-            xv = src->band_v[i * src_stride + w - 1] * i_rfactor[1];
-            xd = src->band_d[i * src_stride + w - 1] * i_rfactor[2];
-            ADM_CM_THRESH_S_I_W_M_1(angles, flt_angles, csf_a_stride, &thr, w, h, i, (w - 1));
-
-            ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                               add_shift_xhcub, shift_xhcub, accum_inner_h);
-            ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                               add_shift_xvcub, shift_xvcub, accum_inner_v);
-            ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                               add_shift_xdcub, shift_xdcub, accum_inner_d);
-
-            accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-            accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-            accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-        }
+        score[p] = (num_scale_h + num_scale_v + num_scale_d);
     }
-    accum_inner_h = 0;
-    accum_inner_v = 0;
-    accum_inner_d = 0;
-
-    /* i=h-1,j=0 */
-    if ((bottom > (h - 1)) && (left <= 0))
-    {
-        xh = src->band_h[(h - 1) * src_stride] * i_rfactor[0];
-        xv = src->band_v[(h - 1) * src_stride] * i_rfactor[1];
-        xd = src->band_d[(h - 1) * src_stride] * i_rfactor[2];
-        ADM_CM_THRESH_S_H_M_1_0(angles, flt_angles, csf_a_stride, &thr, w, h, (h - 1), 0);
-
-        ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                           add_shift_xhcub, shift_xhcub, accum_inner_h);
-        ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                           add_shift_xvcub, shift_xvcub, accum_inner_v);
-        ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                           add_shift_xdcub, shift_xdcub, accum_inner_d);
+    for (int v = 0; v < n_vd; v++) {
+        num[v] = score[2 * v];
+        aim[v] = score[2 * v + 1];
     }
-
-    /* i=h-1,j */
-    if (bottom > (h - 1)) {
-        for (j = start_col; j < end_col; ++j) {
-            xh = src->band_h[(h - 1) * src_stride + j] * i_rfactor[0];
-            xv = src->band_v[(h - 1) * src_stride + j] * i_rfactor[1];
-            xd = src->band_d[(h - 1) * src_stride + j] * i_rfactor[2];
-            ADM_CM_THRESH_S_H_M_1_J(angles, flt_angles, csf_a_stride, &thr, w, h, (h - 1), j);
-
-            ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                               add_shift_xhcub, shift_xhcub, accum_inner_h);
-            ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                               add_shift_xvcub, shift_xvcub, accum_inner_v);
-            ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                               add_shift_xdcub, shift_xdcub, accum_inner_d);
-        }
-    }
-
-    /* i-h-1,j=w-1 */
-    if ((bottom > (h - 1)) && (right > (w - 1)))
-    {
-        xh = src->band_h[(h - 1) * src_stride + w - 1] * i_rfactor[0];
-        xv = src->band_v[(h - 1) * src_stride + w - 1] * i_rfactor[1];
-        xd = src->band_d[(h - 1) * src_stride + w - 1] * i_rfactor[2];
-        ADM_CM_THRESH_S_H_M_1_W_M_1(angles, flt_angles, csf_a_stride, &thr, w, h,
-            (h - 1), (w - 1));
-
-        ADM_CM_ACCUM_ROUND(xh, thr, shift_xhsub, xh_sq, add_shift_xhsq, shift_xhsq, val,
-                           add_shift_xhcub, shift_xhcub, accum_inner_h);
-        ADM_CM_ACCUM_ROUND(xv, thr, shift_xvsub, xv_sq, add_shift_xvsq, shift_xvsq, val,
-                           add_shift_xvcub, shift_xvcub, accum_inner_v);
-        ADM_CM_ACCUM_ROUND(xd, thr, shift_xdsub, xd_sq, add_shift_xdsq, shift_xdsq, val,
-                           add_shift_xdcub, shift_xdcub, accum_inner_d);
-    }
-    accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-    accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-    accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-
-    /**
-     * For h and v total shifts pending from last stage is 6 rfactor[0,1] has 21 shifts
-     * => after cubing (6+21)*3=81 after squaring shifted by 29
-     * hence pending is 52-shift's done based on width and height
-     *
-     * For d total shifts pending from last stage is 6 rfactor[2] has 23 shifts
-     * => after cubing (6+23)*3=87 after squaring shifted by 30
-     * hence pending is 57-shift's done based on width and height
-     */
-    float f_accum_h = (float)(accum_h / pow(2, (52 - shift_xhcub - shift_inner_accum)));
-    float f_accum_v = (float)(accum_v / pow(2, (52 - shift_xvcub - shift_inner_accum)));
-    float f_accum_d = (float)(accum_d / pow(2, (57 - shift_xdcub - shift_inner_accum)));
-
-    // TODO: if we integrate adm_p_norm, adm_p_norm=3.0f here
-    // This would mean:
-    // float num_scale_h = powf(f_accum_h, 1.0f / adm_p_norm) + powf((bottom - top) *
-    //                     (right - left) * adm_noise_weight, 1.0f / adm_p_norm);
-    // float num_scale_v = powf(f_accum_v, 1.0f / adm_p_norm) + powf((bottom - top) *
-    //                     (right - left) * adm_noise_weight, 1.0f / adm_p_norm);
-    // float num_scale_d = powf(f_accum_d, 1.0f / adm_p_norm) + powf((bottom - top) *
-    //                     (right - left) * adm_noise_weight, 1.0f / adm_p_norm);
-    float num_scale_h = powf(f_accum_h, 1.0f / 3.0f) + powf((bottom - top) *
-                        (right - left) * adm_noise_weight, 1.0f / 3.0f);
-    float num_scale_v = powf(f_accum_v, 1.0f / 3.0f) + powf((bottom - top) *
-                        (right - left) * adm_noise_weight, 1.0f / 3.0f);
-    float num_scale_d = powf(f_accum_d, 1.0f / 3.0f) + powf((bottom - top) *
-                        (right - left) * adm_noise_weight, 1.0f / 3.0f);
-
-    return (num_scale_h + num_scale_v + num_scale_d);
 }
 
-float i4_adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride, int scale,
-                       double adm_norm_view_dist, int adm_ref_display_height, int adm_csf_mode, double adm_csf_scale,
-                       double adm_csf_diag_scale, double adm_noise_weight, bool measure_aim)
+void i4_adm_dwt_decouple_cm(AdmBuffer *buf, int w, int h, int src_stride, int scale, const AdmCsf *const csf[2], int n_vd,
+        float num[2], float aim[2])
 {
-    i4_adm_dwt_band_t *src;
-    i4_adm_dwt_band_t *csf_f;
-    i4_adm_dwt_band_t *csf_a;
-    if (measure_aim) {
-        src = &buf->i4_decouple_a;
-        csf_f = &buf->i4_csf_a;
-        csf_a = &buf->i4_csf_f;
-    } else {
-        src = &buf->i4_decouple_r;
-        csf_f = &buf->i4_csf_f;
-        csf_a = &buf->i4_csf_a;
-    }
-
-    // for ADM: scales goes from 0 to 3 but in noise floor paper, it goes from
-    // 1 to 4 (from finest scale to coarsest scale).
-    float factor1, factor2;
-	if (adm_csf_mode == ADM_CSF_MODE_BARTEN) {
-	    factor1 = barten_csf(scale, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM,
-	        adm_csf_scale);
-	    factor2 = barten_csf(scale, adm_norm_view_dist, adm_ref_display_height, DEFAULT_ADM_CSF_LUM,
-	        adm_csf_diag_scale);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND) {
-	    factor1 = barten_watson_blend_csf(scale, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf(scale, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else if (adm_csf_mode == ADM_CSF_MODE_BARTEN_WATSON_BLEND_MAE) {
-	    factor1 = barten_watson_blend_csf_mae(scale, 0, adm_norm_view_dist, adm_ref_display_height);
-	    factor2 = barten_watson_blend_csf_mae(scale, 1, adm_norm_view_dist, adm_ref_display_height);
-	} else {
-	    factor1 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 1, adm_norm_view_dist,
-	        adm_ref_display_height);
-	    factor2 = 1.0f / dwt_quant_step(&dwt_7_9_YCbCr_threshold[0], scale, 2, adm_norm_view_dist,
-	        adm_ref_display_height);
-	}
-	float rfactor1[3] = { factor1, factor1, factor2 };
-
-    const uint32_t rfactor[3] = { (uint32_t)(rfactor1[0] * pow(2, 32)),
-                                  (uint32_t)(rfactor1[1] * pow(2, 32)),
-                                  (uint32_t)(rfactor1[2] * pow(2, 32)) };
+    const int np = 2 * n_vd;
+    const uint32_t *const rfactor[2] = { csf[0]->rfactor, csf[n_vd - 1]->rfactor };
 
     const uint32_t shift_dst[3] = { 28, 28, 28 };
     const uint32_t shift_flt[3] = { 32, 32, 32 };
@@ -1992,9 +828,6 @@ float i4_adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride, 
     const int32_t shift_sq = 30;
     const int32_t add_shift_sq = 536870912; //2^29
     const int32_t shift_sub = 0;
-    int32_t *angles[3] = { csf_a->band_h, csf_a->band_v, csf_a->band_d };
-    int32_t *flt_angles[3] = { csf_f->band_h, csf_f->band_v, csf_f->band_d };
-
     /* The computation of the scales is not required for the regions which lie
      * outside the frame borders
      */
@@ -2003,488 +836,218 @@ float i4_adm_cm(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride, 
     const int right = w - left;
     const int bottom = h - top;
 
-    const int start_col = (left > 1) ? left : 1;
-    const int end_col = (right < (w - 1)) ? right : (w - 1);
-    const int start_row = (top > 1) ? top : 1;
-    const int end_row = (bottom < (h - 1)) ? bottom : (h - 1);
+    const bool edge_c = left <= 0, edge_r = top <= 0;
+    const int start_col = edge_c ? 0 : left;
+    const int end_col = edge_c ? w : right;
+    const int start_row = edge_r ? 0 : top;
+    const int end_row = edge_r ? h : bottom;
 
-    int i, j;
+    const i4_adm_dwt_band_t *const x_src[2] = { &buf->i4_decouple_r, &buf->i4_decouple_a };
+    const i4_adm_dwt_band_t *const csf_src[2] = { &buf->i4_decouple_a, &buf->i4_decouple_r };
+    int32_t *const csf_dec[2][3] = {
+        { csf_src[0]->band_h, csf_src[0]->band_v, csf_src[0]->band_d },
+        { csf_src[1]->band_h, csf_src[1]->band_v, csf_src[1]->band_d },
+    };
+
     int32_t xh, xv, xd, thr;
     int32_t xh_sq, xv_sq, xd_sq;
     int64_t val;
-    int64_t accum_h = 0, accum_v = 0, accum_d = 0;
-    int64_t accum_inner_h = 0, accum_inner_v = 0, accum_inner_d = 0;
-    /* i=0,j=0 */
-    if ((top <= 0) && (left <= 0))
-    {
-        xh = (int32_t)((((int64_t)src->band_h[0] * rfactor[0]) + add_bef_shift_dst[scale - 1])
-            >> shift_dst[scale - 1]);
-        xv = (int32_t)((((int64_t)src->band_v[0] * rfactor[1]) + add_bef_shift_dst[scale - 1])
-            >> shift_dst[scale - 1]);
-        xd = (int32_t)((((int64_t)src->band_d[0] * rfactor[2]) + add_bef_shift_dst[scale - 1])
-            >> shift_dst[scale - 1]);
-        I4_ADM_CM_THRESH_S_0_0(angles, flt_angles, csf_a_stride, &thr, w, h, 0, 0,
-                                       add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
+    int64_t accum[4][3] = { { 0 } };
 
-        I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_h);
-        I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_v);
-        I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_d);
-    }
-
-    /* i=0, j */
-    if (top <= 0)
-    {
-        for (j = start_col; j < end_col; ++j)
-        {
-            xh = (int32_t)((((int64_t)src->band_h[j] * rfactor[0]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xv = (int32_t)((((int64_t)src->band_v[j] * rfactor[1]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xd = (int32_t)((((int64_t)src->band_d[j] * rfactor[2]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            I4_ADM_CM_THRESH_S_0_J(angles, flt_angles, csf_a_stride, &thr, w, h,
-                                           0, j, add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-            I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_h);
-            I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_v);
-            I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_d);
+    const int n_out = end_col - start_col;
+    const int n_t = n_out + 2;
+    const int n_tp = (n_t + 15) & ~15;
+    int dec_left, dec_right;
+    adm_decouple_cols(w, &dec_left, &dec_right);
+    const int pipe_c0 = buf->dwt_col0 > 0 ? buf->dwt_col0 : 0;
+    const int pipe_c1 = buf->dwt_col1 < w ? buf->dwt_col1 : w;
+    int pipe_in0 = 0, pipe_in1 = 0;
+    dwt2_tap_range(buf->pipe_w, pipe_c0, pipe_c1, &pipe_in0, &pipe_in1);
+#define DEC_ROW(r) do { \
+        adm_pipe_dwt_row_s123(buf, scale, (r), src_stride, pipe_in0, pipe_in1); \
+        adm_decouple_s123_row(buf, ADM_RING_ROW(r), ADM_RING_ROW(r), dec_left, dec_right, src_stride, buf->enhn_gain_limit, buf->div_lookup); \
+        if ((r) >= top && (r) < bottom) { \
+            uint64_t ds[3]; \
+            adm_csf_den_s123_row(&buf->i4_ref_dwt2, scale, ADM_RING_ROW(r), left, right, src_stride, buf->den_shift_cub, ds); \
+            const uint64_t den_add = buf->den_shift_accum ? (uint64_t)1 << (buf->den_shift_accum - 1) : 0; \
+            for (int dk = 0; dk < 3; dk++) \
+                buf->den_accum[dk] += (ds[dk] + den_add) >> buf->den_shift_accum; \
+        } \
+    } while (0)
+    const int pipe_r0 = buf->dwt_row0 > 0 ? buf->dwt_row0 : 0;
+    const int pipe_r1 = buf->dwt_row1 < h ? buf->dwt_row1 : h;
+    for (int r = pipe_r0; r < start_row - 1; r++)
+        adm_pipe_dwt_row_s123(buf, scale, r, src_stride, pipe_in0, pipe_in1);
+    if (n_out > 0 && end_row > start_row) {
+        int32_t *row_sum[4][3], *t_row[4], *cen_cur[4], *cen_next[4];
+        for (int p = 0; p < np; p++) {
+            int32_t *base = buf->cm_scratch + (size_t)p * 6 * n_tp;
+            row_sum[p][0] = base; row_sum[p][1] = base + n_tp; row_sum[p][2] = base + 2 * n_tp;
+            t_row[p] = base + 3 * n_tp; cen_cur[p] = base + 4 * n_tp; cen_next[p] = base + 5 * n_tp;
         }
-    }
+        if (!edge_r)
+            DEC_ROW(start_row - 1);
+        DEC_ROW(start_row);
+        for (int p = 0; p < np; p++) {
+            if (!edge_r)
+                i4_adm_cm_row_csf_edge(row_sum[p][0], NULL, csf_dec[p & 1], rfactor[p >> 1], add_bef_shift_dst[scale - 1],
+                                       add_bef_shift_flt[scale - 1], ADM_RING_ROW(start_row - 1), src_stride, start_col, n_t,
+                                       edge_c, edge_c);
+            i4_adm_cm_row_csf_edge(row_sum[p][1], cen_cur[p], csf_dec[p & 1], rfactor[p >> 1], add_bef_shift_dst[scale - 1],
+                                   add_bef_shift_flt[scale - 1], ADM_RING_ROW(start_row), src_stride, start_col, n_t,
+                                   edge_c, edge_c);
+        }
 
-    /* i=0,j=w-1 */
-    if ((top <= 0) && (right > (w - 1)))
-    {
-        xh = (int32_t)((((int64_t)src->band_h[w - 1] * rfactor[0]) +
-            add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-        xv = (int32_t)((((int64_t)src->band_v[w - 1] * rfactor[1]) +
-            add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-        xd = (int32_t)((((int64_t)src->band_d[w - 1] * rfactor[2]) +
-            add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-        I4_ADM_CM_THRESH_S_0_W_M_1(angles, flt_angles, csf_a_stride, &thr, w, h, 0, (w - 1),
-                                           add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-        I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_h);
-        I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_v);
-        I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_d);
-    }
-
-    accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-    accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-    accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-
-    if ((left > 0) && (right <= (w - 1))) /* Completely within frame */
-    {
-        for (i = start_row; i < end_row; ++i)
-        {
-            accum_inner_h = 0;
-            accum_inner_v = 0;
-            accum_inner_d = 0;
-            for (j = start_col; j < end_col; ++j)
-            {
-
-                xh = (int32_t)((((int64_t)src->band_h[i * src_stride + j] * rfactor[0]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                xv = (int32_t)((((int64_t)src->band_v[i * src_stride + j] * rfactor[1]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                xd = (int32_t)((((int64_t)src->band_d[i * src_stride + j] * rfactor[2]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                I4_ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j,
-                                               add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-                I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_h);
-                I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_v);
-                I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_d);
+        for (int i = start_row; i < end_row; ++i) {
+            const bool last = edge_r && i == h - 1;
+            if (!last)
+                DEC_ROW(i + 1);
+            int64_t inner[4][3] = { { 0 } };
+            for (int p = 0; p < np; p++) {
+                if (last) {
+                    memcpy(row_sum[p][2], row_sum[p][1], n_t * sizeof(int32_t));
+                } else {
+                    i4_adm_cm_row_csf_edge(row_sum[p][2], cen_next[p], csf_dec[p & 1], rfactor[p >> 1], add_bef_shift_dst[scale - 1],
+                                           add_bef_shift_flt[scale - 1], ADM_RING_ROW(i + 1), src_stride, start_col, n_t,
+                                           edge_c, edge_c);
+                    if (edge_r && i == 0)
+                        memcpy(row_sum[p][0], row_sum[p][2], n_t * sizeof(int32_t));
+                }
+                for (int q = 0; q < n_t; q++)
+                    t_row[p][q] = row_sum[p][0][q] + row_sum[p][1][q] + row_sum[p][2][q];
             }
-            accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-            accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-            accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-        }
-    }
-    else if ((left <= 0) && (right <= (w - 1))) /* Right border within frame, left outside */
-    {
-        for (i = start_row; i < end_row; ++i)
-        {
-            accum_inner_h = 0;
-            accum_inner_v = 0;
-            accum_inner_d = 0;
 
-            /* j = 0 */
-            xh = (int32_t)((((int64_t)src->band_h[i * src_stride] * rfactor[0]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xv = (int32_t)((((int64_t)src->band_v[i * src_stride] * rfactor[1]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xd = (int32_t)((((int64_t)src->band_d[i * src_stride] * rfactor[2]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            I4_ADM_CM_THRESH_S_I_0(angles, flt_angles, csf_a_stride, &thr, w, h, i, 0,
-                                           add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
+            for (int q = 0; q < n_out; q++) {
+                const int j = start_col + q;
+                for (int p = 0; p < np; p++) {
+                    xh = (int32_t)((((int64_t)x_src[p & 1]->band_h[ADM_RING_ROW(i) * src_stride + j] * rfactor[p >> 1][0]) +
+                        add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
+                    xv = (int32_t)((((int64_t)x_src[p & 1]->band_v[ADM_RING_ROW(i) * src_stride + j] * rfactor[p >> 1][1]) +
+                        add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
+                    xd = (int32_t)((((int64_t)x_src[p & 1]->band_d[ADM_RING_ROW(i) * src_stride + j] * rfactor[p >> 1][2]) +
+                        add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
+                    thr = t_row[p][q] + t_row[p][q + 1] + t_row[p][q + 2] + cen_cur[p][q + 1];
 
-            I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_h);
-            I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_v);
-            I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_d);
-
-            /* j within frame */
-            for (j = start_col; j < end_col; ++j)
-            {
-                xh = (int32_t)((((int64_t)src->band_h[i * src_stride + j] * rfactor[0]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                xv = (int32_t)((((int64_t)src->band_v[i * src_stride + j] * rfactor[1]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                xd = (int32_t)((((int64_t)src->band_d[i * src_stride + j] * rfactor[2]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                I4_ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j,
-                                               add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-                I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_h);
-                I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_v);
-                I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_d);
+                    I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
+                                          add_shift_cub, shift_cub, inner[p][0]);
+                    I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
+                                          add_shift_cub, shift_cub, inner[p][1]);
+                    I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
+                                          add_shift_cub, shift_cub, inner[p][2]);
+                }
             }
-            accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-            accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-            accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-        }
-    }
-    else if ((left > 0) && (right > (w - 1))) /* Left border within frame, right outside */
-    {
-        for (i = start_row; i < end_row; ++i)
-        {
-            accum_inner_h = 0;
-            accum_inner_v = 0;
-            accum_inner_d = 0;
-            /* j within frame */
-            for (j = start_col; j < end_col; ++j)
-            {
-                xh = (int32_t)((((int64_t)src->band_h[i * src_stride + j] * rfactor[0]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                xv = (int32_t)((((int64_t)src->band_v[i * src_stride + j] * rfactor[1]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                xd = (int32_t)((((int64_t)src->band_d[i * src_stride + j] * rfactor[2]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                I4_ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j,
-                                               add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
 
-                I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_h);
-                I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_v);
-                I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_d);
+            for (int p = 0; p < np; p++) {
+                for (int k = 0; k < 3; k++)
+                    accum[p][k] += (inner[p][k] + add_shift_inner_accum) >> shift_inner_accum;
+
+                int32_t *oldest = row_sum[p][0];
+                row_sum[p][0] = row_sum[p][1];
+                row_sum[p][1] = row_sum[p][2];
+                row_sum[p][2] = oldest;
+                int32_t *done = cen_cur[p];
+                cen_cur[p] = cen_next[p];
+                cen_next[p] = done;
             }
-            /* j = w-1 */
-            xh = (int32_t)((((int64_t)src->band_h[i * src_stride + w - 1] * rfactor[i * src_stride + w - 1])
-                + add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xv = (int32_t)((((int64_t)src->band_v[i * src_stride + w - 1] * rfactor[i * src_stride + w - 1])
-                + add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xd = (int32_t)((((int64_t)src->band_d[i * src_stride + w - 1] * rfactor[i * src_stride + w - 1])
-                + add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            I4_ADM_CM_THRESH_S_I_W_M_1(angles, flt_angles, csf_a_stride, &thr, w, h, i, (w - 1),
-                                               add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-            I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_h);
-            I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_v);
-            I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_d);
-
-            accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-            accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-            accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
         }
     }
-    else /* Both borders outside frame */
-    {
-        for (i = start_row; i < end_row; ++i)
-        {
-            accum_inner_h = 0;
-            accum_inner_v = 0;
-            accum_inner_d = 0;
+    for (int r = end_row + 1; r < pipe_r1; r++)
+        adm_pipe_dwt_row_s123(buf, scale, r, src_stride, pipe_in0, pipe_in1);
+#undef DEC_ROW
 
-            /* j = 0 */
-            xh = (int32_t)((((int64_t)src->band_h[i * src_stride] * rfactor[0]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xv = (int32_t)((((int64_t)src->band_v[i * src_stride] * rfactor[1]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xd = (int32_t)((((int64_t)src->band_d[i * src_stride] * rfactor[2]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            I4_ADM_CM_THRESH_S_I_0(angles, flt_angles, csf_a_stride, &thr, w, h, i, 0,
-                                           add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
+    float score[4];
+    for (int p = 0; p < np; p++) {
+        const double nw = (p & 1) ? 0.0 : csf[p >> 1]->noise_weight;
+        const int64_t accum_h = accum[p][0], accum_v = accum[p][1], accum_d = accum[p][2];
+        float f_accum_h = (float)(accum_h / final_shift[scale - 1]);
+        float f_accum_v = (float)(accum_v / final_shift[scale - 1]);
+        float f_accum_d = (float)(accum_d / final_shift[scale - 1]);
 
-            I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_h);
-            I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_v);
-            I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_d);
+        float num_scale_h = powf(f_accum_h, 1.0f / 3.0f) + powf((bottom - top) * (right - left) * nw, 1.0f / 3.0f);
+        float num_scale_v = powf(f_accum_v, 1.0f / 3.0f) + powf((bottom - top) * (right - left) * nw, 1.0f / 3.0f);
+        float num_scale_d = powf(f_accum_d, 1.0f / 3.0f) + powf((bottom - top) * (right - left) * nw, 1.0f / 3.0f);
 
-            /* j within frame */
-            for (j = start_col; j < end_col; ++j)
-            {
-                xh = (int32_t)((((int64_t)src->band_h[i * src_stride + j] * rfactor[0]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                xv = (int32_t)((((int64_t)src->band_v[i * src_stride + j] * rfactor[1]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                xd = (int32_t)((((int64_t)src->band_d[i * src_stride + j] * rfactor[2]) +
-                    add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-                I4_ADM_CM_THRESH_S_I_J(angles, flt_angles, csf_a_stride, &thr, w, h, i, j,
-                                               add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-                I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_h);
-                I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_v);
-                I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                      add_shift_cub, shift_cub, accum_inner_d);
-            }
-            /* j = w-1 */
-            xh = (int32_t)((((int64_t)src->band_h[i * src_stride + w - 1] * rfactor[0]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xv = (int32_t)((((int64_t)src->band_v[i * src_stride + w - 1] * rfactor[1]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xd = (int32_t)((((int64_t)src->band_d[i * src_stride + w - 1] * rfactor[2]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            I4_ADM_CM_THRESH_S_I_W_M_1(angles, flt_angles, csf_a_stride, &thr, w, h, i, (w - 1),
-                                               add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-            I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_h);
-            I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_v);
-            I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_d);
-
-            accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-            accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-            accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-        }
+        score[p] = (num_scale_h + num_scale_v + num_scale_d);
     }
-    accum_inner_h = 0;
-    accum_inner_v = 0;
-    accum_inner_d = 0;
-
-    /* i=h-1,j=0 */
-    if ((bottom > (h - 1)) && (left <= 0))
-    {
-        xh = (int32_t)((((int64_t)src->band_h[(h - 1) * src_stride] * rfactor[0]) +
-            add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-        xv = (int32_t)((((int64_t)src->band_v[(h - 1) * src_stride] * rfactor[1]) +
-            add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-        xd = (int32_t)((((int64_t)src->band_d[(h - 1) * src_stride] * rfactor[2]) +
-            add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-        I4_ADM_CM_THRESH_S_H_M_1_0(angles, flt_angles, csf_a_stride, &thr, w, h, (h - 1), 0,
-                                           add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-        I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_h);
-        I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_v);
-        I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_d);
-    }
-
-    /* i=h-1,j */
-    if (bottom > (h - 1))
-    {
-        for (j = start_col; j < end_col; ++j)
-        {
-            xh = (int32_t)((((int64_t)src->band_h[(h - 1) * src_stride + j] * rfactor[0]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xv = (int32_t)((((int64_t)src->band_v[(h - 1) * src_stride + j] * rfactor[1]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            xd = (int32_t)((((int64_t)src->band_d[(h - 1) * src_stride + j] * rfactor[2]) +
-                add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-            I4_ADM_CM_THRESH_S_H_M_1_J(angles, flt_angles, csf_a_stride, &thr, w, h, (h - 1), j,
-                                               add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-            I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_h);
-            I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_v);
-            I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                                  add_shift_cub, shift_cub, accum_inner_d);
-        }
-    }
-
-    /* i-h-1,j=w-1 */
-    if ((bottom > (h - 1)) && (right > (w - 1)))
-    {
-        xh = (int32_t)((((int64_t)src->band_h[(h - 1) * src_stride + w - 1] * rfactor[0]) +
-            add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-        xv = (int32_t)((((int64_t)src->band_v[(h - 1) * src_stride + w - 1] * rfactor[1]) +
-            add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-        xd = (int32_t)((((int64_t)src->band_d[(h - 1) * src_stride + w - 1] * rfactor[2]) +
-            add_bef_shift_dst[scale - 1]) >> shift_dst[scale - 1]);
-        I4_ADM_CM_THRESH_S_H_M_1_W_M_1(angles, flt_angles, csf_a_stride, &thr, w, h, (h - 1),
-                                               (w - 1), add_bef_shift_flt[scale - 1], shift_flt[scale - 1]);
-
-        I4_ADM_CM_ACCUM_ROUND(xh, thr, shift_sub, xh_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_h);
-        I4_ADM_CM_ACCUM_ROUND(xv, thr, shift_sub, xv_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_v);
-        I4_ADM_CM_ACCUM_ROUND(xd, thr, shift_sub, xd_sq, add_shift_sq, shift_sq, val,
-                              add_shift_cub, shift_cub, accum_inner_d);
-    }
-    accum_h += (accum_inner_h + add_shift_inner_accum) >> shift_inner_accum;
-    accum_v += (accum_inner_v + add_shift_inner_accum) >> shift_inner_accum;
-    accum_d += (accum_inner_d + add_shift_inner_accum) >> shift_inner_accum;
-
-    /**
-     * Converted to floating-point for calculating the final scores
-     * Final shifts is calculated from 3*(shifts_from_previous_stage(i.e src comes from dwt)+32)-total_shifts_done_in_this_function
-     */
-    float f_accum_h = (float)(accum_h / final_shift[scale - 1]);
-    float f_accum_v = (float)(accum_v / final_shift[scale - 1]);
-    float f_accum_d = (float)(accum_d / final_shift[scale - 1]);
-
-    // TODO: if we integrate adm_p_norm, adm_p_norm=3.0f here
-    // This would mean:
-    // float num_scale_h = powf(f_accum_h, 1.0f / adm_p_norm) + powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / adm_p_norm);
-    // float num_scale_v = powf(f_accum_v, 1.0f / adm_p_norm) + powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / adm_p_norm);
-    // float num_scale_d = powf(f_accum_d, 1.0f / adm_p_norm) + powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / adm_p_norm);
-    float num_scale_h = powf(f_accum_h, 1.0f / 3.0f) + powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / 3.0f);
-    float num_scale_v = powf(f_accum_v, 1.0f / 3.0f) + powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / 3.0f);
-    float num_scale_d = powf(f_accum_d, 1.0f / 3.0f) + powf((bottom - top) * (right - left) * adm_noise_weight, 1.0f / 3.0f);
-
-    return (num_scale_h + num_scale_v + num_scale_d);
-}
-
-static void i16_to_i32(adm_dwt_band_t *src, i4_adm_dwt_band_t *dst,
-                       int w, int h, int stride)
-{
-    for (int i = 0; i < (h + 1) / 2; ++i) {
-        int16_t *src_band_a_addr = &src->band_a[i * stride];
-        int32_t *dst_band_a_addr = &dst->band_a[i * stride];
-        for (int j = 0; j < (w + 1) / 2; ++j) {
-            *(dst_band_a_addr++) = (int32_t)(*(src_band_a_addr++));
-        }
+    for (int v = 0; v < n_vd; v++) {
+        num[v] = score[2 * v];
+        aim[v] = score[2 * v + 1];
     }
 }
 
-void adm_dwt2_8(const uint8_t *src, const adm_dwt_band_t *dst,
-                       AdmBuffer *buf, int w, int h, int src_stride,
-                       int dst_stride)
+static inline int32_t dwt2_filter4(const int16_t *f, int32_t s0, int32_t s1, int32_t s2, int32_t s3, int32_t add,
+                                   int shift)
 {
-    const int16_t *filter_lo = dwt2_db2_coeffs_lo;
-    const int16_t *filter_hi = dwt2_db2_coeffs_hi;
+    const int32_t accum = f[0] * s0 + f[1] * s1 + f[2] * s2 + f[3] * s3;
+    return (accum + add) >> shift;
+}
 
-    const int16_t shift_VP = 8;
-    const int16_t shift_HP = 16;
-    const int32_t add_shift_VP = 128;
-    const int32_t add_shift_HP = 32768;
+static inline int32_t dwt2_filter4_i64(const int16_t *f, int32_t s0, int32_t s1, int32_t s2, int32_t s3, int32_t add,
+                                       int shift)
+{
+    const int64_t accum = (int64_t)f[0] * s0 + (int64_t)f[1] * s1 + (int64_t)f[2] * s2 + (int64_t)f[3] * s3;
+    return (int32_t)((accum + add) >> shift);
+}
 
+static inline void adm_dwt2_row_impl(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w,
+                                     int src_stride, int dst_stride, bool wide, int bits, int i, int hvd_row,
+                                     int col_in0, int col_in1)
+{
+    const int16_t *filter[2] = { dwt2_db2_coeffs_lo, dwt2_db2_coeffs_hi };
+    const int half = 1 << (bits - 1);
     int **ind_y = buf->ind_y;
     int **ind_x = buf->ind_x;
 
-    int16_t *tmplo = (int16_t *)buf->tmp_ref;
-    int16_t *tmphi = tmplo + w;
-    int32_t accum;
+    int16_t *tmp_base = buf->tmp_ref;
+    int16_t *tmp[2] = { tmp_base, tmp_base + w };
+    int16_t *out[2][2] = {
+        { NULL, dst->band_v + hvd_row * dst_stride },
+        { dst->band_h + hvd_row * dst_stride, dst->band_d + hvd_row * dst_stride },
+    };
 
-    for (int i = 0; i < (h + 1) / 2; ++i) {
-        /* Vertical pass. */
-        for (int j = 0; j < w; ++j) {
-            uint16_t u_s0 = src[ind_y[0][i] * src_stride + j];
-            uint16_t u_s1 = src[ind_y[1][i] * src_stride + j];
-            uint16_t u_s2 = src[ind_y[2][i] * src_stride + j];
-            uint16_t u_s3 = src[ind_y[3][i] * src_stride + j];
+    /* Vertical pass. */
+    int row[4];
+    for (int k = 0; k < 4; k++)
+        row[k] = ind_y[k][i] * src_stride;
+    for (int j = col_in0; j < col_in1; ++j) {
+        int32_t s[4];
+        for (int k = 0; k < 4; k++)
+            s[k] = (wide ? ((const uint16_t *)src)[row[k] + j] : ((const uint8_t *)src)[row[k] + j]) - half;
+        for (int f = 0; f < 2; f++)
+            tmp[f][j] = dwt2_filter4(filter[f], s[0], s[1], s[2], s[3], half, bits);
+    }
 
-            accum = 0;
-            accum += (int32_t)filter_lo[0] * (int32_t)u_s0;
-            accum += (int32_t)filter_lo[1] * (int32_t)u_s1;
-            accum += (int32_t)filter_lo[2] * (int32_t)u_s2;
-            accum += (int32_t)filter_lo[3] * (int32_t)u_s3;
-
-            /* normalizing is done for range from(0 to N) to (-N/2 to N/2) */
-            accum -= (int32_t)dwt2_db2_coeffs_lo_sum * add_shift_VP;
-
-            tmplo[j] = (accum + add_shift_VP) >> shift_VP;
-
-            accum = 0;
-            accum += (int32_t)filter_hi[0] * (int32_t)u_s0;
-            accum += (int32_t)filter_hi[1] * (int32_t)u_s1;
-            accum += (int32_t)filter_hi[2] * (int32_t)u_s2;
-            accum += (int32_t)filter_hi[3] * (int32_t)u_s3;
-
-            /* normalizing is done for range from(0 to N) to (-N/2 to N/2) */
-            accum -= (int32_t)dwt2_db2_coeffs_hi_sum * add_shift_VP;
-
-            tmphi[j] = (accum + add_shift_VP) >> shift_VP;
-        }
-
-        /* Horizontal pass (lo and hi). */
-        for (int j = 0; j < (w + 1) / 2; ++j) {
-            int j0 = ind_x[0][j];
-            int j1 = ind_x[1][j];
-            int j2 = ind_x[2][j];
-            int j3 = ind_x[3][j];
-
-            int16_t s0 = tmplo[j0];
-            int16_t s1 = tmplo[j1];
-            int16_t s2 = tmplo[j2];
-            int16_t s3 = tmplo[j3];
-
-            accum = 0;
-            accum += (int32_t)filter_lo[0] * s0;
-            accum += (int32_t)filter_lo[1] * s1;
-            accum += (int32_t)filter_lo[2] * s2;
-            accum += (int32_t)filter_lo[3] * s3;
-            dst->band_a[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
-
-            accum = 0;
-            accum += (int32_t)filter_hi[0] * s0;
-            accum += (int32_t)filter_hi[1] * s1;
-            accum += (int32_t)filter_hi[2] * s2;
-            accum += (int32_t)filter_hi[3] * s3;
-            dst->band_v[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
-
-            s0 = tmphi[j0];
-            s1 = tmphi[j1];
-            s2 = tmphi[j2];
-            s3 = tmphi[j3];
-
-            accum = 0;
-            accum += (int32_t)filter_lo[0] * s0;
-            accum += (int32_t)filter_lo[1] * s1;
-            accum += (int32_t)filter_lo[2] * s2;
-            accum += (int32_t)filter_lo[3] * s3;
-            dst->band_h[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
-
-            accum = 0;
-            accum += (int32_t)filter_hi[0] * s0;
-            accum += (int32_t)filter_hi[1] * s1;
-            accum += (int32_t)filter_hi[2] * s2;
-            accum += (int32_t)filter_hi[3] * s3;
-            dst->band_d[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
+    /* Horizontal pass (lo and hi). */
+    for (int j = 0; j < (w + 1) / 2; ++j) {
+        for (int v = 0; v < 2; v++) {
+            const int16_t *t = tmp[v];
+            const int s0 = t[ind_x[0][j]], s1 = t[ind_x[1][j]], s2 = t[ind_x[2][j]], s3 = t[ind_x[3][j]];
+            for (int f = 0; f < 2; f++) {
+                const int32_t val = dwt2_filter4(filter[f], s0, s1, s2, s3, 32768, 16);
+                if (v == 0 && f == 0)
+                    adm_dwt_ll_store(dst, i, dst_stride, j, val);
+                else
+                    out[v][f][j] = val;
+            }
         }
     }
 }
 
-static void adm_dwt2_8_lo(const uint8_t *src, const adm_dwt_band_t *dst,
-                       AdmBuffer *buf, int w, int h, int src_stride,
-                       int dst_stride)
+void adm_dwt2_8_row(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h, int src_stride,
+                    int dst_stride, int i, int hvd_row, int col_in0, int col_in1)
 {
-    //8 bit only low-pass filtering using DWT2 
+    (void) h;
+    adm_dwt2_row_impl(src, dst, buf, w, src_stride, dst_stride, false, 8, i, hvd_row, col_in0, col_in1);
+}
+
+static inline void adm_dwt2_lo_impl(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
+                                    int src_stride, int dst_stride, int wide, int bits)
+{
     const int16_t *filter_lo = dwt2_db2_coeffs_lo;
 
-    const int16_t shift_VP = 8;
+    const int16_t shift_VP = bits;
     const int16_t shift_HP = 16;
-    const int32_t add_shift_VP = 128;
+    const int32_t add_shift_VP = 1 << (bits - 1);
     const int32_t add_shift_HP = 32768;
 
     int **ind_y = buf->ind_y;
@@ -2496,16 +1059,15 @@ static void adm_dwt2_8_lo(const uint8_t *src, const adm_dwt_band_t *dst,
     for (int i = 0; i < (h + 1) / 2; ++i) {
         /* Vertical pass. */
         for (int j = 0; j < w; ++j) {
-            uint16_t u_s0 = src[ind_y[0][i] * src_stride + j];
-            uint16_t u_s1 = src[ind_y[1][i] * src_stride + j];
-            uint16_t u_s2 = src[ind_y[2][i] * src_stride + j];
-            uint16_t u_s3 = src[ind_y[3][i] * src_stride + j];
+            uint16_t u_s[4];
+            for (int k = 0; k < 4; ++k) {
+                const size_t idx = (size_t)ind_y[k][i] * src_stride + j;
+                u_s[k] = wide ? ((const uint16_t *)src)[idx] : ((const uint8_t *)src)[idx];
+            }
 
             accum = 0;
-            accum += (int32_t)filter_lo[0] * (int32_t)u_s0;
-            accum += (int32_t)filter_lo[1] * (int32_t)u_s1;
-            accum += (int32_t)filter_lo[2] * (int32_t)u_s2;
-            accum += (int32_t)filter_lo[3] * (int32_t)u_s3;
+            for (int k = 0; k < 4; ++k)
+                accum += (int32_t)filter_lo[k] * (int32_t)u_s[k];
 
             /* normalizing is done for range from(0 to N) to (-N/2 to N/2) */
             accum -= (int32_t)dwt2_db2_coeffs_lo_sum * add_shift_VP;
@@ -2515,558 +1077,264 @@ static void adm_dwt2_8_lo(const uint8_t *src, const adm_dwt_band_t *dst,
 
         /* Horizontal pass */
         for (int j = 0; j < (w + 1) / 2; ++j) {
-            int j0 = ind_x[0][j];
-            int j1 = ind_x[1][j];
-            int j2 = ind_x[2][j];
-            int j3 = ind_x[3][j];
-
-            int16_t s0 = tmplo[j0];
-            int16_t s1 = tmplo[j1];
-            int16_t s2 = tmplo[j2];
-            int16_t s3 = tmplo[j3];
-
             accum = 0;
-            accum += (int32_t)filter_lo[0] * s0;
-            accum += (int32_t)filter_lo[1] * s1;
-            accum += (int32_t)filter_lo[2] * s2;
-            accum += (int32_t)filter_lo[3] * s3;
-            dst->band_a[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
-
+            for (int k = 0; k < 4; ++k)
+                accum += (int32_t)filter_lo[k] * tmplo[ind_x[k][j]];
+            adm_dwt_ll_store(dst, i, dst_stride, j, (accum + add_shift_HP) >> shift_HP);
         }
     }
 }
 
-static void adm_dwt2_16_lo(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
-                        int src_stride, int dst_stride, int inp_size_bits)
+static void adm_dwt2_8_lo(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h, int src_stride,
+                          int dst_stride)
 {
-    //16 bit only low-pass filtering using DWT2 
-    const int16_t *filter_lo = dwt2_db2_coeffs_lo;
-
-    const int16_t shift_VP = inp_size_bits;
-    const int16_t shift_HP = 16;
-    const int32_t add_shift_VP = 1 << (inp_size_bits - 1);
-    const int32_t add_shift_HP = 32768;
-
-    int **ind_y = buf->ind_y;
-    int **ind_x = buf->ind_x;
-
-    int16_t *tmplo = (int16_t *)buf->tmp_ref;
-    int32_t accum;
-
-    for (int i = 0; i < (h + 1) / 2; ++i) {
-        /* Vertical pass. */
-        for (int j = 0; j < w; ++j) {
-            uint16_t u_s0 = src[ind_y[0][i] * src_stride + j];
-            uint16_t u_s1 = src[ind_y[1][i] * src_stride + j];
-            uint16_t u_s2 = src[ind_y[2][i] * src_stride + j];
-            uint16_t u_s3 = src[ind_y[3][i] * src_stride + j];
-
-            accum = 0;
-            accum += (int32_t)filter_lo[0] * (int32_t)u_s0;
-            accum += (int32_t)filter_lo[1] * (int32_t)u_s1;
-            accum += (int32_t)filter_lo[2] * (int32_t)u_s2;
-            accum += (int32_t)filter_lo[3] * (int32_t)u_s3;
-
-            /* normalizing is done for range from(0 to N) to (-N/2 to N/2) */
-            accum -= (int32_t)dwt2_db2_coeffs_lo_sum * add_shift_VP;
-
-            tmplo[j] = (accum + add_shift_VP) >> shift_VP;
-        }
-
-        /* Horizontal pass (lo and hi). */
-        for (int j = 0; j < (w + 1) / 2; ++j) {
-            int j0 = ind_x[0][j];
-            int j1 = ind_x[1][j];
-            int j2 = ind_x[2][j];
-            int j3 = ind_x[3][j];
-
-            int16_t s0 = tmplo[j0];
-            int16_t s1 = tmplo[j1];
-            int16_t s2 = tmplo[j2];
-            int16_t s3 = tmplo[j3];
-
-            accum = 0;
-            accum += (int32_t)filter_lo[0] * s0;
-            accum += (int32_t)filter_lo[1] * s1;
-            accum += (int32_t)filter_lo[2] * s2;
-            accum += (int32_t)filter_lo[3] * s3;
-            dst->band_a[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
-        }
-    }
+    adm_dwt2_lo_impl(src, dst, buf, w, h, src_stride, dst_stride, 0, 8);
 }
 
-void adm_dwt2_16(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
-                        int src_stride, int dst_stride, int inp_size_bits)
+static void adm_dwt2_16_lo(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h, int src_stride,
+                           int dst_stride)
 {
-    const int16_t *filter_lo = dwt2_db2_coeffs_lo;
-    const int16_t *filter_hi = dwt2_db2_coeffs_hi;
-
-    const int16_t shift_VP = inp_size_bits;
-    const int16_t shift_HP = 16;
-    const int32_t add_shift_VP = 1 << (inp_size_bits - 1);
-    const int32_t add_shift_HP = 32768;
-
-    int **ind_y = buf->ind_y;
-    int **ind_x = buf->ind_x;
-
-    int16_t *tmplo = (int16_t *)buf->tmp_ref;
-    int16_t *tmphi = tmplo + w;
-    int32_t accum;
-
-    for (int i = 0; i < (h + 1) / 2; ++i) {
-        /* Vertical pass. */
-        for (int j = 0; j < w; ++j) {
-            uint16_t u_s0 = src[ind_y[0][i] * src_stride + j];
-            uint16_t u_s1 = src[ind_y[1][i] * src_stride + j];
-            uint16_t u_s2 = src[ind_y[2][i] * src_stride + j];
-            uint16_t u_s3 = src[ind_y[3][i] * src_stride + j];
-
-            accum = 0;
-            accum += (int32_t)filter_lo[0] * (int32_t)u_s0;
-            accum += (int32_t)filter_lo[1] * (int32_t)u_s1;
-            accum += (int32_t)filter_lo[2] * (int32_t)u_s2;
-            accum += (int32_t)filter_lo[3] * (int32_t)u_s3;
-
-            /* normalizing is done for range from(0 to N) to (-N/2 to N/2) */
-            accum -= (int32_t)dwt2_db2_coeffs_lo_sum * add_shift_VP;
-
-            tmplo[j] = (accum + add_shift_VP) >> shift_VP;
-
-            accum = 0;
-            accum += (int32_t)filter_hi[0] * (int32_t)u_s0;
-            accum += (int32_t)filter_hi[1] * (int32_t)u_s1;
-            accum += (int32_t)filter_hi[2] * (int32_t)u_s2;
-            accum += (int32_t)filter_hi[3] * (int32_t)u_s3;
-
-            /* normalizing is done for range from(0 to N) to (-N/2 to N/2) */
-            accum -= (int32_t)dwt2_db2_coeffs_hi_sum * add_shift_VP;
-
-            tmphi[j] = (accum + add_shift_VP) >> shift_VP;
-        }
-
-        /* Horizontal pass (lo and hi). */
-        for (int j = 0; j < (w + 1) / 2; ++j) {
-            int j0 = ind_x[0][j];
-            int j1 = ind_x[1][j];
-            int j2 = ind_x[2][j];
-            int j3 = ind_x[3][j];
-
-            int16_t s0 = tmplo[j0];
-            int16_t s1 = tmplo[j1];
-            int16_t s2 = tmplo[j2];
-            int16_t s3 = tmplo[j3];
-
-            accum = 0;
-            accum += (int32_t)filter_lo[0] * s0;
-            accum += (int32_t)filter_lo[1] * s1;
-            accum += (int32_t)filter_lo[2] * s2;
-            accum += (int32_t)filter_lo[3] * s3;
-            dst->band_a[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
-
-            accum = 0;
-            accum += (int32_t)filter_hi[0] * s0;
-            accum += (int32_t)filter_hi[1] * s1;
-            accum += (int32_t)filter_hi[2] * s2;
-            accum += (int32_t)filter_hi[3] * s3;
-            dst->band_v[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
-
-            s0 = tmphi[j0];
-            s1 = tmphi[j1];
-            s2 = tmphi[j2];
-            s3 = tmphi[j3];
-
-            accum = 0;
-            accum += (int32_t)filter_lo[0] * s0;
-            accum += (int32_t)filter_lo[1] * s1;
-            accum += (int32_t)filter_lo[2] * s2;
-            accum += (int32_t)filter_lo[3] * s3;
-            dst->band_h[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
-
-            accum = 0;
-            accum += (int32_t)filter_hi[0] * s0;
-            accum += (int32_t)filter_hi[1] * s1;
-            accum += (int32_t)filter_hi[2] * s2;
-            accum += (int32_t)filter_hi[3] * s3;
-            dst->band_d[i * dst_stride + j] = (accum + add_shift_HP) >> shift_HP;
-        }
-    }
+    adm_dwt2_lo_impl(src, dst, buf, w, h, src_stride, dst_stride, 1, buf->bpc);
 }
 
-void adm_dwt2_s123_combined(const int32_t *i4_ref_scale, const int32_t *i4_curr_dis,
+void adm_dwt2_16_row(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h, int src_stride,
+                     int dst_stride, int i, int hvd_row, int col_in0, int col_in1)
+{
+    (void) h;
+    adm_dwt2_row_impl(src, dst, buf, w, src_stride, dst_stride, true, buf->bpc, i, hvd_row, col_in0, col_in1);
+}
+
+void adm_dwt2_s123_combined_row(const int32_t *i4_ref_scale, const int32_t *i4_curr_dis,
                                    AdmBuffer *buf, int w, int h, int ref_stride,
-                                   int dis_stride, int dst_stride, int scale)
+                                   int dis_stride, int dst_stride, int scale, int i, int hvd_row,
+    int col_in0, int col_in1)
 {
-    const i4_adm_dwt_band_t *i4_ref_dwt2 = &buf->i4_ref_dwt2;
-    const i4_adm_dwt_band_t *i4_dis_dwt2 = &buf->i4_dis_dwt2;
+    (void) h;
     int **ind_y = buf->ind_y;
     int **ind_x = buf->ind_x;
 
-    const int16_t *filter_lo = dwt2_db2_coeffs_lo;
-    const int16_t *filter_hi = dwt2_db2_coeffs_hi;
+    const int16_t *filter[2] = { dwt2_db2_coeffs_lo, dwt2_db2_coeffs_hi };
 
     const int32_t add_bef_shift_round_VP[3] = { 0, 32768, 32768 };
     const int32_t add_bef_shift_round_HP[3] = { 16384, 32768, 16384 };
     const int16_t shift_VerticalPass[3] = { 0, 16, 16 };
     const int16_t shift_HorizontalPass[3] = { 15, 16, 15 };
+    const int32_t add_vp = add_bef_shift_round_VP[scale - 1], add_hp = add_bef_shift_round_HP[scale - 1];
+    const int shift_vp = shift_VerticalPass[scale - 1], shift_hp = shift_HorizontalPass[scale - 1];
 
-    int32_t *tmplo_ref = buf->tmp_ref;
-    int32_t *tmphi_ref = tmplo_ref + w;
-    int32_t *tmplo_dis = tmphi_ref + w;
-    int32_t *tmphi_dis = tmplo_dis + w;
-    int32_t s10, s11, s12, s13;
+    const int32_t *src[2] = { i4_ref_scale, i4_curr_dis };
+    const int src_stride[2] = { ref_stride, dis_stride };
+    int32_t *tmp_base = buf->tmp_ref;
+    int32_t *tmp[2][2] = {
+        { tmp_base, tmp_base + w },
+        { tmp_base + 2 * w, tmp_base + 3 * w },
+    };
+    const i4_adm_dwt_band_t *dwt[2] = { &buf->i4_ref_dwt2, &buf->i4_dis_dwt2 };
+    int32_t *out[2][2][2];
+    for (int pic = 0; pic < 2; pic++) {
+        out[pic][0][0] = dwt[pic]->band_a + i * dst_stride;
+        out[pic][0][1] = dwt[pic]->band_v + hvd_row * dst_stride;
+        out[pic][1][0] = dwt[pic]->band_h + hvd_row * dst_stride;
+        out[pic][1][1] = dwt[pic]->band_d + hvd_row * dst_stride;
+    }
 
-    int64_t accum_ref;
-
-    for (int i = 0; i < (h + 1) / 2; ++i)
-    {
-        /* Vertical pass. */
-        for (int j = 0; j < w; ++j)
-        {
-            s10 = i4_ref_scale[ind_y[0][i] * ref_stride + j];
-            s11 = i4_ref_scale[ind_y[1][i] * ref_stride + j];
-            s12 = i4_ref_scale[ind_y[2][i] * ref_stride + j];
-            s13 = i4_ref_scale[ind_y[3][i] * ref_stride + j];
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_lo[0] * s10;
-            accum_ref += (int64_t)filter_lo[1] * s11;
-            accum_ref += (int64_t)filter_lo[2] * s12;
-            accum_ref += (int64_t)filter_lo[3] * s13;
-            tmplo_ref[j] = (int32_t)((accum_ref + add_bef_shift_round_VP[scale - 1])
-                >> shift_VerticalPass[scale - 1]);
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_hi[0] * s10;
-            accum_ref += (int64_t)filter_hi[1] * s11;
-            accum_ref += (int64_t)filter_hi[2] * s12;
-            accum_ref += (int64_t)filter_hi[3] * s13;
-            tmphi_ref[j] = (int32_t)((accum_ref + add_bef_shift_round_VP[scale - 1])
-                >> shift_VerticalPass[scale - 1]);
-
-            s10 = i4_curr_dis[ind_y[0][i] * dis_stride + j];
-            s11 = i4_curr_dis[ind_y[1][i] * dis_stride + j];
-            s12 = i4_curr_dis[ind_y[2][i] * dis_stride + j];
-            s13 = i4_curr_dis[ind_y[3][i] * dis_stride + j];
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_lo[0] * s10;
-            accum_ref += (int64_t)filter_lo[1] * s11;
-            accum_ref += (int64_t)filter_lo[2] * s12;
-            accum_ref += (int64_t)filter_lo[3] * s13;
-            tmplo_dis[j] = (int32_t)((accum_ref + add_bef_shift_round_VP[scale - 1])
-                >> shift_VerticalPass[scale - 1]);
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_hi[0] * s10;
-            accum_ref += (int64_t)filter_hi[1] * s11;
-            accum_ref += (int64_t)filter_hi[2] * s12;
-            accum_ref += (int64_t)filter_hi[3] * s13;
-            tmphi_dis[j] = (int32_t)((accum_ref + add_bef_shift_round_VP[scale - 1])
-                >> shift_VerticalPass[scale - 1]);
+    for (int j = col_in0; j < col_in1; ++j) {
+        for (int pic = 0; pic < 2; pic++) {
+            int32_t s[4];
+            for (int k = 0; k < 4; k++)
+                s[k] = src[pic][ind_y[k][i] * src_stride[pic] + j];
+            for (int f = 0; f < 2; f++)
+                tmp[pic][f][j] = dwt2_filter4_i64(filter[f], s[0], s[1], s[2], s[3], add_vp, shift_vp);
         }
-        /* Horizontal pass (lo and hi). */
-        for (int j = 0; j < (w + 1) / 2; ++j)
-        {
-            int j0 = ind_x[0][j];
-            int j1 = ind_x[1][j];
-            int j2 = ind_x[2][j];
-            int j3 = ind_x[3][j];
+    }
 
-            s10 = tmplo_ref[j0];
-            s11 = tmplo_ref[j1];
-            s12 = tmplo_ref[j2];
-            s13 = tmplo_ref[j3];
-
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_lo[0] * s10;
-            accum_ref += (int64_t)filter_lo[1] * s11;
-            accum_ref += (int64_t)filter_lo[2] * s12;
-            accum_ref += (int64_t)filter_lo[3] * s13;
-            i4_ref_dwt2->band_a[i * dst_stride + j] = (int32_t)((accum_ref +
-                add_bef_shift_round_HP[scale - 1]) >> shift_HorizontalPass[scale - 1]);
-
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_hi[0] * s10;
-            accum_ref += (int64_t)filter_hi[1] * s11;
-            accum_ref += (int64_t)filter_hi[2] * s12;
-            accum_ref += (int64_t)filter_hi[3] * s13;
-            i4_ref_dwt2->band_v[i * dst_stride + j] = (int32_t)((accum_ref +
-                add_bef_shift_round_HP[scale - 1]) >> shift_HorizontalPass[scale - 1]);
-
-            s10 = tmphi_ref[j0];
-            s11 = tmphi_ref[j1];
-            s12 = tmphi_ref[j2];
-            s13 = tmphi_ref[j3];
-
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_lo[0] * s10;
-            accum_ref += (int64_t)filter_lo[1] * s11;
-            accum_ref += (int64_t)filter_lo[2] * s12;
-            accum_ref += (int64_t)filter_lo[3] * s13;
-            i4_ref_dwt2->band_h[i * dst_stride + j] = (int32_t)((accum_ref +
-                add_bef_shift_round_HP[scale - 1]) >> shift_HorizontalPass[scale - 1]);
-
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_hi[0] * s10;
-            accum_ref += (int64_t)filter_hi[1] * s11;
-            accum_ref += (int64_t)filter_hi[2] * s12;
-            accum_ref += (int64_t)filter_hi[3] * s13;
-            i4_ref_dwt2->band_d[i * dst_stride + j] = (int32_t)((accum_ref +
-                add_bef_shift_round_HP[scale - 1]) >> shift_HorizontalPass[scale - 1]);
-
-            s10 = tmplo_dis[j0];
-            s11 = tmplo_dis[j1];
-            s12 = tmplo_dis[j2];
-            s13 = tmplo_dis[j3];
-
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_lo[0] * s10;
-            accum_ref += (int64_t)filter_lo[1] * s11;
-            accum_ref += (int64_t)filter_lo[2] * s12;
-            accum_ref += (int64_t)filter_lo[3] * s13;
-            i4_dis_dwt2->band_a[i * dst_stride + j] = (int32_t)((accum_ref +
-                add_bef_shift_round_HP[scale - 1]) >> shift_HorizontalPass[scale - 1]);
-
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_hi[0] * s10;
-            accum_ref += (int64_t)filter_hi[1] * s11;
-            accum_ref += (int64_t)filter_hi[2] * s12;
-            accum_ref += (int64_t)filter_hi[3] * s13;
-            i4_dis_dwt2->band_v[i * dst_stride + j] = (int32_t)((accum_ref +
-                add_bef_shift_round_HP[scale - 1]) >> shift_HorizontalPass[scale - 1]);
-
-            s10 = tmphi_dis[j0];
-            s11 = tmphi_dis[j1];
-            s12 = tmphi_dis[j2];
-            s13 = tmphi_dis[j3];
-
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_lo[0] * s10;
-            accum_ref += (int64_t)filter_lo[1] * s11;
-            accum_ref += (int64_t)filter_lo[2] * s12;
-            accum_ref += (int64_t)filter_lo[3] * s13;
-            i4_dis_dwt2->band_h[i * dst_stride + j] = (int32_t)((accum_ref +
-                add_bef_shift_round_HP[scale - 1]) >> shift_HorizontalPass[scale - 1]);
-
-            accum_ref = 0;
-            accum_ref += (int64_t)filter_hi[0] * s10;
-            accum_ref += (int64_t)filter_hi[1] * s11;
-            accum_ref += (int64_t)filter_hi[2] * s12;
-            accum_ref += (int64_t)filter_hi[3] * s13;
-            i4_dis_dwt2->band_d[i * dst_stride + j] = (int32_t)((accum_ref +
-                add_bef_shift_round_HP[scale - 1]) >> shift_HorizontalPass[scale - 1]);
+    /* Horizontal pass (lo and hi). */
+    for (int j = 0; j < (w + 1) / 2; ++j) {
+        for (int pic = 0; pic < 2; pic++) {
+            for (int t = 0; t < 2; t++) {
+                const int32_t *v = tmp[pic][t];
+                const int32_t s0 = v[ind_x[0][j]], s1 = v[ind_x[1][j]], s2 = v[ind_x[2][j]], s3 = v[ind_x[3][j]];
+                for (int f = 0; f < 2; f++)
+                    out[pic][t][f][j] = dwt2_filter4_i64(filter[f], s0, s1, s2, s3, add_hp, shift_hp);
+            }
         }
     }
 }
 
-typedef struct {
-    double score, num, den, aim;  // adm2, adm_num, adm_den, aim
-    double scores[8];             // per-scale num/den pairs (scale0..3)
-} AdmScore;
+void dwt2_tap_range(int n, int lo, int hi, int *tlo, int *thi)
+{
+    const int half = (n + 1) / 2;
+    int mn = n, mx = -1;
+    for (int i = lo; i < hi; i++) {
+        int t[4];
+        if (i == 0) {
+            t[0] = 1; t[1] = 0; t[2] = 1; t[3] = 2;
+        } else {
+            const int c = 2 * i;
+            t[0] = c - 1; t[1] = c; t[2] = c + 1; t[3] = c + 2;
+            if (i >= half - 2) {
+                for (int k = 0; k < 4; k++)
+                    if (t[k] >= n)
+                        t[k] = 2 * n - t[k] - 1;
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            if (t[k] < mn) mn = t[k];
+            if (t[k] > mx) mx = t[k];
+        }
+    }
+    *tlo = mn;
+    *thi = mx + 1;
+}
 
-void integer_compute_adm(AdmState *s, VmafPicture *ref_pic, VmafPicture *dis_pic,
-                         AdmBuffer *buf, AdmScore out[2])
+typedef struct AdmRegion { int r0, r1, c0, c1; } AdmRegion;
+
+static void adm_dwt_regions(AdmRegion out[4], int w, int h)
+{
+    int wi[5], hi[5];
+    AdmRegion use[4];
+    wi[0] = w;
+    hi[0] = h;
+    for (int sc = 0; sc < 4; sc++) {
+        const int bw = (wi[sc] + 1) / 2, bh = (hi[sc] + 1) / 2;
+        wi[sc + 1] = bw;
+        hi[sc + 1] = bh;
+        int left = bw * ADM_BORDER_FACTOR - 0.5 - 1;
+        int top = bh * ADM_BORDER_FACTOR - 0.5 - 1;
+        if (left < 0) left = 0;
+        if (top < 0) top = 0;
+        int right = bw - left + 2;
+        int bottom = bh - top + 2;
+        if (right > bw) right = bw;
+        if (bottom > bh) bottom = bh;
+        use[sc] = (AdmRegion) { top, bottom, left, right };
+    }
+    out[3] = use[3];
+    for (int sc = 2; sc >= 0; sc--) {
+        int r0, r1, c0, c1;
+        dwt2_tap_range(hi[sc + 1], out[sc + 1].r0, out[sc + 1].r1, &r0, &r1);
+        dwt2_tap_range(wi[sc + 1], out[sc + 1].c0, out[sc + 1].c1, &c0, &c1);
+        out[sc].r0 = use[sc].r0 < r0 ? use[sc].r0 : r0;
+        out[sc].r1 = use[sc].r1 > r1 ? use[sc].r1 : r1;
+        out[sc].c0 = use[sc].c0 < c0 ? use[sc].c0 : c0;
+        out[sc].c1 = use[sc].c1 > c1 ? use[sc].c1 : c1;
+    }
+}
+
+static void adm_select_scale(AdmBuffer *buf, int scale)
+{
+    const AdmScaleInfo *info = &buf->scales[scale];
+    buf->ind_y = (int **)info->ind_y;
+    buf->ind_x = (int **)info->ind_x;
+    buf->dwt_row0 = info->row0;
+    buf->dwt_row1 = info->row1;
+    buf->dwt_col0 = info->col0;
+    buf->dwt_col1 = info->col1;
+}
+
+static void adm_store_scale(const AdmState *s, AdmScore out[2], int scale, const float num[2], const float aim[2],
+                            const float den[2])
+{
+    for (int v = 0; v < adm_n_view_dist(s); v++) {
+        out[v].scores[2 * scale + 0] = num[v];
+        out[v].scores[2 * scale + 1] = den[v];
+        out[v].aim_scales[scale] = s->adm_skip_aim ? 0.0f : aim[v];
+    }
+}
+
+static void adm_score_scale0(const AdmState *s, AdmBuffer *buf, int scale, const VmafPicture *ref_pic,
+                             const VmafPicture *dis_pic, AdmScore out[2])
+{
+    float num[2] = { 0.0f, 0.0f }, aim[2] = { 0.0f, 0.0f }, den[2];
+    const AdmScaleInfo *info = &buf->scales[scale];
+    const int sample_shift = buf->bpc == 8 ? 0 : 1;
+    const size_t ref_stride = ref_pic->stride[0] >> sample_shift;
+    const size_t dis_stride = dis_pic->stride[0] >> sample_shift;
+    if (s->adm_skip_scale0) {
+        // skip scale 0 by downsampling by 2 using low-pass filters in DWT2
+        s->dwt2_lo(ref_pic->data[0], &buf->ref_dwt2, buf, info->in_w, info->in_h, ref_stride, buf->stride);
+        s->dwt2_lo(dis_pic->data[0], &buf->dis_dwt2, buf, info->in_w, info->in_h, dis_stride, buf->stride);
+        den[0] = den[1] = 1e-10f;  // avoid divide by zero
+        adm_store_scale(s, out, scale, num, aim, den);
+        return;
+    }
+    buf->pipe_ref_stride = ref_stride;
+    buf->pipe_dis_stride = dis_stride;
+    buf->pipe_ref_src = ref_pic->data[0];
+    buf->pipe_dis_src = dis_pic->data[0];
+    buf->pipe_w = info->in_w;
+    buf->pipe_h = info->in_h;
+    buf->den_shift_accum = adm_den_shift_accum_scale0(info->w, info->h);
+    const int n_vd = adm_n_view_dist(s);
+    const AdmCsf *const csf[2] = { &s->csf[0][scale], &s->csf[1][scale] };
+    buf->den_accum[0] = buf->den_accum[1] = buf->den_accum[2] = 0;
+    s->adm_dwt_decouple_cm(buf, info->w, info->h, buf->stride, csf, n_vd, num, aim);
+    for (int v = 0; v < n_vd; v++)
+        den[v] = adm_csf_den_scale_finish(buf->den_accum[0], buf->den_accum[1], buf->den_accum[2],
+                                          (int32_t)buf->den_shift_accum, info->w, info->h, csf[v]);
+    adm_store_scale(s, out, scale, num, aim, den);
+}
+
+static void adm_score_scale123(const AdmState *s, AdmBuffer *buf, int scale, const VmafPicture *ref_pic,
+                               const VmafPicture *dis_pic, AdmScore out[2])
+{
+    float num[2] = { 0.0f, 0.0f }, aim[2] = { 0.0f, 0.0f }, den[2] = { 1e-10f, 1e-10f };
+    (void) ref_pic;
+    (void) dis_pic;
+    const AdmScaleInfo *info = &buf->scales[scale];
+    buf->pipe_ref_stride = buf->pipe_dis_stride = buf->stride;
+    buf->pipe_ref_src = buf->i4_ref_dwt2.band_a;
+    buf->pipe_dis_src = buf->i4_dis_dwt2.band_a;
+    buf->pipe_w = info->in_w;
+    buf->pipe_h = info->in_h;
+    adm_den_shifts_s123(info->w, info->h, &buf->den_shift_accum, &buf->den_shift_cub);
+    const int n_vd = adm_n_view_dist(s);
+    const AdmCsf *const csf[2] = { &s->csf[0][scale], &s->csf[1][scale] };
+    buf->den_accum[0] = buf->den_accum[1] = buf->den_accum[2] = 0;
+    s->i4_adm_dwt_decouple_cm(buf, info->w, info->h, buf->stride, scale, csf, n_vd, num, aim);
+    for (int v = 0; v < n_vd; v++)
+        den[v] = adm_csf_den_s123_finish(buf->den_accum[0], buf->den_accum[1], buf->den_accum[2], scale,
+                                         buf->den_shift_accum, buf->den_shift_cub, info->w, info->h, csf[v]);
+    adm_store_scale(s, out, scale, num, aim, den);
+}
+
+static void integer_compute_adm(AdmState *s, VmafPicture *ref_pic, VmafPicture *dis_pic,
+                                AdmBuffer *buf, AdmScore out[2])
 {
     // Evaluate ADM at one or two viewing distances (the second is used only
     // when adm_norm_view_dist_extra > 0). The DWT + decouple stages are
     // view-distance-independent, so they run once per scale; only the CSF
     // weighting + pooling is repeated per distance, reusing the shared buffers.
-    // Everything below is derived from s; named locals keep the inner loop terse.
-    const double nvd[2] = { s->adm_norm_view_dist, s->adm_norm_view_dist_extra };
-    const int n_vd = (s->adm_norm_view_dist_extra > 0.0) ? 2 : 1;
-    const double adm_enhn_gain_limit = s->adm_enhn_gain_limit;
-    const double adm_csf_scale = s->adm_csf_scale;
-    const double adm_csf_diag_scale = s->adm_csf_diag_scale;
-    const double adm_noise_weight = s->adm_noise_weight;
-    const int adm_ref_display_height = s->adm_ref_display_height;
-    const int adm_csf_mode = s->adm_csf_mode;
-    const bool adm_skip_aim = s->adm_skip_aim;
-    const bool adm_skip_scale0 = s->adm_skip_scale0;
-
-    int w = ref_pic->w[0];
-    int h = ref_pic->h[0];
-
-    const double numden_limit = 1e-10 * (w * h) / (1920.0 * 1080.0);
-
-    size_t curr_ref_stride;
-    size_t curr_dis_stride;
-    size_t buf_stride = buf->ind_size_x >> 2;
-
-    int32_t *i4_curr_ref_scale = NULL;
-    int32_t *i4_curr_dis_scale = NULL;
-
-    if (ref_pic->bpc == 8) {
-        curr_ref_stride = ref_pic->stride[0];
-        curr_dis_stride = dis_pic->stride[0];
-    }
-    else {
-        curr_ref_stride = ref_pic->stride[0] >> 1;
-        curr_dis_stride = dis_pic->stride[0] >> 1;
+    for (int scale = 0; scale < 4; ++scale) {
+        adm_select_scale(buf, scale);
+        buf->scales[scale].score(s, buf, scale, ref_pic, dis_pic, out);
     }
 
-    double num[2] = { 0, 0 };
-    double den[2] = { 0, 0 };
-    double aim_num[2] = { 0, 0 };
-
-    for (unsigned scale = 0; scale < 4; ++scale) {
-        dwt2_src_indices_filt(buf->ind_y, buf->ind_x, w, h);
-
-        // DWT (and decouple) once per scale -- view-distance-independent.
-        if (scale == 0) {
-            if (adm_skip_scale0) {
-                // skip scale 0 by downsampling by 2 using low-pass filters in DWT2
-                if (ref_pic->bpc == 8) {
-                    adm_dwt2_8_lo(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                            curr_ref_stride, buf_stride);
-                    adm_dwt2_8_lo(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                            curr_dis_stride, buf_stride);
-                }
-                else {
-                    adm_dwt2_16_lo(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                                curr_ref_stride, buf_stride, ref_pic->bpc);
-                    adm_dwt2_16_lo(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                                curr_dis_stride, buf_stride, dis_pic->bpc);
-                }
-
-                i16_to_i32(&buf->ref_dwt2, &buf->i4_ref_dwt2, w, h, buf_stride);
-                i16_to_i32(&buf->dis_dwt2, &buf->i4_dis_dwt2, w, h, buf_stride);
-
-                w = (w + 1) / 2;
-                h = (h + 1) / 2;
-            }
-            else {
-                if (ref_pic->bpc == 8) {
-                    s->dwt2_8(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                              curr_ref_stride, buf_stride);
-                    s->dwt2_8(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                              curr_dis_stride, buf_stride);
-                }
-                else {
-                    s->dwt2_16(ref_pic->data[0], &buf->ref_dwt2, buf, w, h,
-                                curr_ref_stride, buf_stride, ref_pic->bpc);
-                    s->dwt2_16(dis_pic->data[0], &buf->dis_dwt2, buf, w, h,
-                                curr_dis_stride, buf_stride, dis_pic->bpc);
-                }
-
-                i16_to_i32(&buf->ref_dwt2, &buf->i4_ref_dwt2, w, h, buf_stride);
-                i16_to_i32(&buf->dis_dwt2, &buf->i4_dis_dwt2, w, h, buf_stride);
-
-                w = (w + 1) / 2;
-                h = (h + 1) / 2;
-
-                s->adm_decouple(buf, w, h, buf_stride, adm_enhn_gain_limit, div_lookup);
-            }
-        }
-        else {
-            s->adm_dwt2_s123_combined(i4_curr_ref_scale, i4_curr_dis_scale, buf, w, h, curr_ref_stride,
-                                   curr_dis_stride, buf_stride, scale);
-
-            w = (w + 1) / 2;
-            h = (h + 1) / 2;
-
-            s->adm_decouple_s123(buf, w, h, buf_stride, adm_enhn_gain_limit, div_lookup);
-        }
-
-        // CSF weighting + pooling, once per viewing distance. Running the passes
-        // back-to-back is safe: CSF only writes csf_a/csf_f and leaves the
-        // decouple buffers it reads unchanged, so the passes are independent.
-        for (int v = 0; v < n_vd; v++) {
-            float num_scale = 0.0;
-            float den_scale = 0.0;
-            float aim_num_scale = 0.0;
-
-            if (scale == 0 && adm_skip_scale0) {
-                den_scale = 1e-10;  // avoid divide by zero
-            }
-            else if (scale == 0) {
-                den_scale = s->adm_csf_den_scale(&buf->ref_dwt2, w, h, buf_stride,
-                                    nvd[v], adm_ref_display_height,
-                                    adm_csf_mode, adm_csf_scale,
-                                    adm_csf_diag_scale, adm_noise_weight);
-
-                s->adm_csf(buf, w, h, buf_stride, nvd[v],
-                           adm_ref_display_height, adm_csf_mode, adm_csf_scale,
-                           adm_csf_diag_scale, false);
-
-                num_scale = s->adm_cm(buf, w, h, buf_stride, buf_stride,
-                                nvd[v], adm_ref_display_height,
-                                adm_csf_mode, adm_csf_scale,
-                                adm_csf_diag_scale, adm_noise_weight, false);
-
-                if (!adm_skip_aim) {
-                    s->adm_csf(buf, w, h, buf_stride, nvd[v],
-                               adm_ref_display_height, adm_csf_mode,
-                               adm_csf_scale, adm_csf_diag_scale, true);
-
-                    aim_num_scale = s->adm_cm(buf, w, h, buf_stride, buf_stride,
-                                    nvd[v], adm_ref_display_height,
-                                    adm_csf_mode, adm_csf_scale,
-                                    adm_csf_diag_scale, 0.0, true);
-                }
-            }
-            else {
-                den_scale = s->adm_csf_den_s123(
-                        &buf->i4_ref_dwt2, scale, w, h, buf_stride,
-                        nvd[v], adm_ref_display_height,
-                        adm_csf_mode, adm_csf_scale, adm_csf_diag_scale,
-                        adm_noise_weight);
-
-                s->i4_adm_csf(buf, scale, w, h, buf_stride, nvd[v],
-                              adm_ref_display_height, adm_csf_mode, adm_csf_scale,
-                              adm_csf_diag_scale, false);
-
-                num_scale = s->i4_adm_cm(buf, w, h, buf_stride, buf_stride, scale,
-                                 nvd[v], adm_ref_display_height,
-                                 adm_csf_mode, adm_csf_scale, adm_csf_diag_scale,
-                                 adm_noise_weight, false);
-
-                if (!adm_skip_aim) {
-                    s->i4_adm_csf(buf, scale, w, h, buf_stride,
-                                  nvd[v], adm_ref_display_height, adm_csf_mode,
-                                  adm_csf_scale, adm_csf_diag_scale, true);
-
-                    aim_num_scale = s->i4_adm_cm(buf, w, h, buf_stride, buf_stride,
-                                 scale, nvd[v], adm_ref_display_height,
-                                 adm_csf_mode, adm_csf_scale, adm_csf_diag_scale,
-                                 0.0, true);
-                }
-            }
-
-            num[v] += num_scale;
-            den[v] += den_scale;
-            aim_num[v] += aim_num_scale;
-
-            out[v].scores[2 * scale + 0] = num_scale;
-            out[v].scores[2 * scale + 1] = den_scale;
-        }
-
-        i4_curr_ref_scale = buf->i4_ref_dwt2.band_a;
-        i4_curr_dis_scale = buf->i4_dis_dwt2.band_a;
-
-        curr_ref_stride = buf_stride;
-        curr_dis_stride = buf_stride;
-    }
+    const int n_vd = adm_n_view_dist(s);
+    const double numden_limit = 1e-10 * (buf->scales[0].in_w * buf->scales[0].in_h) / (1920.0 * 1080.0);
 
     for (int v = 0; v < n_vd; v++) {
-        double num_v = num[v] < numden_limit ? 0 : num[v];
-        double den_v = den[v] < numden_limit ? 0 : den[v];
+        double num = 0, den = 0, aim_num = 0;
+        for (int scale = 0; scale < 4; scale++) {
+            num += out[v].scores[2 * scale + 0];
+            den += out[v].scores[2 * scale + 1];
+            aim_num += out[v].aim_scales[scale];
+        }
+
+        double num_v = num < numden_limit ? 0 : num;
+        double den_v = den < numden_limit ? 0 : den;
 
         if (den_v == 0.0) {
             out[v].score = 1.0f;
-        }
-        else {
+        } else {
             // normalize AIM score by the DLM denominator
-            out[v].aim = aim_num[v] / den_v;
+            out[v].aim = aim_num / den_v;
             out[v].score = num_v / den_v;
         }
+
         out[v].num = num_v;
         out[v].den = den_v;
     }
-}
-
-static inline void *init_dwt_band(adm_dwt_band_t *band, char *data_top, size_t stride)
-{
-    band->band_a = (int16_t *)data_top; data_top += stride;
-    band->band_h = (int16_t *)data_top; data_top += stride;
-    band->band_v = (int16_t *)data_top; data_top += stride;
-    band->band_d = (int16_t *)data_top; data_top += stride;
-    return data_top;
 }
 
 static inline void *init_index(int32_t **index, char *data_top, size_t stride)
@@ -3090,6 +1358,7 @@ static inline void *i4_init_dwt_band(i4_adm_dwt_band_t *band, char *data_top,
 
 static inline void *init_dwt_band_hvd(adm_dwt_band_t *band, char *data_top, size_t stride)
 {
+    band->band_a32 = NULL;
     band->band_a = NULL;
     band->band_h = (int16_t *)data_top; data_top += stride;
     band->band_v = (int16_t *)data_top; data_top += stride;
@@ -3106,47 +1375,86 @@ static inline void *i4_init_dwt_band_hvd(i4_adm_dwt_band_t *band, char *data_top
     return data_top;
 }
 
+static inline size_t adm_ind_line_size(int n)
+{
+    return ALIGN_CEIL(((n + 1) / 2) * sizeof(int32_t));
+}
+
+static size_t adm_ind_mem_size(int w, int h)
+{
+    size_t size = 0;
+    for (int sc = 0; sc < 4; sc++, w = (w + 1) / 2, h = (h + 1) / 2)
+        size += 4 * (adm_ind_line_size(w) + adm_ind_line_size(h));
+    return size;
+}
+
+static void adm_scales_init(AdmBuffer *buf, int w, int h)
+{
+    AdmRegion roi[4];
+    const bool use_roi = w >= 64 && h >= 64;
+    if (use_roi)
+        adm_dwt_regions(roi, w, h);
+    char *ind_top = buf->ind_mem;
+    for (int sc = 0, sw = w, sh = h; sc < 4; sc++) {
+        const int in_w = sw, in_h = sh;
+        sw = (sw + 1) / 2;
+        sh = (sh + 1) / 2;
+        AdmScaleInfo info = {
+            .in_w = in_w, .in_h = in_h, .w = sw, .h = sh,
+            .row0 = use_roi ? roi[sc].r0 : 0, .row1 = use_roi ? roi[sc].r1 : INT_MAX,
+            .col0 = use_roi ? roi[sc].c0 : 0, .col1 = use_roi ? roi[sc].c1 : INT_MAX,
+            .score = sc == 0 ? adm_score_scale0 : adm_score_scale123,
+        };
+        ind_top = init_index(info.ind_x, ind_top, adm_ind_line_size(in_w));
+        ind_top = init_index(info.ind_y, ind_top, adm_ind_line_size(in_h));
+        dwt2_src_indices_filt(info.ind_y, info.ind_x, in_w, in_h);
+        buf->scales[sc] = info;
+    }
+    buf->ind_x = buf->scales[0].ind_x;
+    buf->ind_y = buf->scales[0].ind_y;
+}
+
 int adm_buffer_alloc(AdmBuffer *buf, int w, int h)
 {
     memset(buf, 0, sizeof(*buf));
 
     buf->ind_size_x   = ALIGN_CEIL(((w + 1) / 2) * sizeof(int32_t));
-    buf->ind_size_y   = ALIGN_CEIL(((h + 1) / 2) * sizeof(int32_t));
-    size_t buf_sz_one = buf->ind_size_x * ((h + 1) / 2);
-
-    const size_t rows_s1 = (size_t)(((h + 1) / 2 + 1) / 2) + 2;
-    const size_t buf_sz_s1 = buf->ind_size_x * rows_s1;
-    const size_t data_sz = 10 * buf_sz_one + 2 * buf_sz_one + 18 * buf_sz_s1;
+    buf->stride       = buf->ind_size_x / sizeof(int32_t);
+    const size_t buf_sz_one = buf->ind_size_x * ((h + 1) / 2);
+    const size_t ring_i16 = ALIGN_CEIL(ADM_RING_ROWS * (buf->ind_size_x / 2));
+    const size_t ring_i32 = ALIGN_CEIL(ADM_RING_ROWS * buf->ind_size_x);
+    const size_t n_rings = 12;
+    const size_t data_sz = n_rings * ring_i16
+                         + 2 * buf_sz_one + n_rings * ring_i32;
 
     buf->data_buf = aligned_malloc(data_sz, MAX_ALIGN);
     if (!buf->data_buf) goto fail;
     memset(buf->data_buf, 0, data_sz);
     buf->tmp_ref = aligned_malloc(ALIGN_CEIL(w * sizeof(int32_t)) * 4, MAX_ALIGN);
     if (!buf->tmp_ref) goto fail;
-    buf->buf_x_orig = aligned_malloc(buf->ind_size_x * 4, MAX_ALIGN);
-    if (!buf->buf_x_orig) goto fail;
-    buf->buf_y_orig = aligned_malloc(buf->ind_size_y * 4, MAX_ALIGN);
-    if (!buf->buf_y_orig) goto fail;
+    buf->ind_mem = aligned_malloc(adm_ind_mem_size(w, h), MAX_ALIGN);
+    if (!buf->ind_mem) goto fail;
+    const size_t cm_row_n = (buf->stride + 15) & ~15;
+    buf->cm_scratch = aligned_malloc((4 * 6 * (cm_row_n + 64) + 64) * sizeof(int32_t), MAX_ALIGN);
+    if (!buf->cm_scratch) goto fail;
+    buf->dwt_row0 = buf->dwt_col0 = 0;
+    buf->dwt_row1 = buf->dwt_col1 = INT_MAX;
 
     void *data_top = buf->data_buf;
-    data_top = init_dwt_band(&buf->ref_dwt2, data_top, buf_sz_one / 2);
-    data_top = init_dwt_band(&buf->dis_dwt2, data_top, buf_sz_one / 2);
-    data_top = init_dwt_band_hvd(&buf->decouple_r, data_top, buf_sz_one / 2);
-    data_top = init_dwt_band_hvd(&buf->decouple_a, data_top, buf_sz_one / 2);
-    data_top = init_dwt_band_hvd(&buf->csf_a, data_top, buf_sz_one / 2);
-    data_top = init_dwt_band_hvd(&buf->csf_f, data_top, buf_sz_one / 2);
+    data_top = init_dwt_band_hvd(&buf->ref_dwt2, data_top, ring_i16);
+    data_top = init_dwt_band_hvd(&buf->dis_dwt2, data_top, ring_i16);
+    data_top = init_dwt_band_hvd(&buf->decouple_r, data_top, ring_i16);
+    data_top = init_dwt_band_hvd(&buf->decouple_a, data_top, ring_i16);
 
-    data_top = i4_init_dwt_band(&buf->i4_ref_dwt2, data_top, buf_sz_one, buf_sz_s1);
-    data_top = i4_init_dwt_band(&buf->i4_dis_dwt2, data_top, buf_sz_one, buf_sz_s1);
-    data_top = i4_init_dwt_band_hvd(&buf->i4_decouple_r, data_top, buf_sz_s1);
-    data_top = i4_init_dwt_band_hvd(&buf->i4_decouple_a, data_top, buf_sz_s1);
-    data_top = i4_init_dwt_band_hvd(&buf->i4_csf_a, data_top, buf_sz_s1);
-    data_top = i4_init_dwt_band_hvd(&buf->i4_csf_f, data_top, buf_sz_s1);
+    data_top = i4_init_dwt_band(&buf->i4_ref_dwt2, data_top, buf_sz_one, ring_i32);
+    data_top = i4_init_dwt_band(&buf->i4_dis_dwt2, data_top, buf_sz_one, ring_i32);
+    data_top = i4_init_dwt_band_hvd(&buf->i4_decouple_r, data_top, ring_i32);
+    data_top = i4_init_dwt_band_hvd(&buf->i4_decouple_a, data_top, ring_i32);
 
-    void *ind_buf_y = buf->buf_y_orig;
-    init_index(buf->ind_y, ind_buf_y, buf->ind_size_y);
-    void *ind_buf_x = buf->buf_x_orig;
-    init_index(buf->ind_x, ind_buf_x, buf->ind_size_x);
+    buf->ref_dwt2.band_a32 = buf->i4_ref_dwt2.band_a;
+    buf->dis_dwt2.band_a32 = buf->i4_dis_dwt2.band_a;
+
+    adm_scales_init(buf, w, h);
 
     div_lookup_generator();
 
@@ -3161,9 +1469,41 @@ void adm_buffer_free(AdmBuffer *buf)
 {
     if (buf->data_buf)    aligned_free(buf->data_buf);
     if (buf->tmp_ref)     aligned_free(buf->tmp_ref);
-    if (buf->buf_x_orig)  aligned_free(buf->buf_x_orig);
-    if (buf->buf_y_orig)  aligned_free(buf->buf_y_orig);
+    if (buf->ind_mem)     aligned_free(buf->ind_mem);
+    if (buf->cm_scratch)  aligned_free(buf->cm_scratch);
     memset(buf, 0, sizeof(*buf));
+}
+
+void adm_init_dispatch(AdmState *s)
+{
+    const unsigned cpu_flags = vmaf_get_cpu_flags();
+    const int bpc = s->buf.bpc;
+
+    s->adm_dwt_decouple_cm = adm_dwt_decouple_cm;
+    s->i4_adm_dwt_decouple_cm = i4_adm_dwt_decouple_cm;
+    s->dwt2_lo = bpc == 8 ? adm_dwt2_8_lo : adm_dwt2_16_lo;
+    s->buf.dwt2_row = bpc == 8 ? adm_dwt2_8_row : adm_dwt2_16_row;
+    s->buf.dwt2_row_s123 = adm_dwt2_s123_combined_row;
+
+#if ARCH_X86
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2) {
+        s->adm_dwt_decouple_cm = adm_dwt_decouple_cm_avx2;
+        s->i4_adm_dwt_decouple_cm = i4_adm_dwt_decouple_cm_avx2;
+        s->buf.dwt2_row_s123 = adm_dwt2_s123_combined_avx2_row;
+        s->buf.dwt2_row = bpc == 8 ? adm_dwt2_8_avx2_row : adm_dwt2_16_avx2_row;
+    }
+#if HAVE_AVX512
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512) {
+        s->adm_dwt_decouple_cm = s->adm_approx_cube ? adm_dwt_decouple_cm_approx_avx512 : adm_dwt_decouple_cm_avx512;
+        s->i4_adm_dwt_decouple_cm =
+            s->adm_approx_cube ? i4_adm_dwt_decouple_cm_approx_avx512 : i4_adm_dwt_decouple_cm_avx512;
+        s->buf.dwt2_row_s123 = adm_dwt2_s123_combined_avx512_row;
+        s->buf.dwt2_row = bpc == 8 ? adm_dwt2_8_avx512_row : adm_dwt2_16_avx512_row;
+    }
+#endif
+#else
+    (void) cpu_flags;
+#endif
 }
 
 static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
@@ -3171,64 +1511,22 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 {
     AdmState *s = fex->priv;
     (void) pix_fmt;
-    (void) bpc;
 
-    s->dwt2_8 = adm_dwt2_8;
-    s->dwt2_16 = adm_dwt2_16;
-    s->adm_decouple = adm_decouple;
-    s->adm_decouple_s123 = adm_decouple_s123;
-    s->adm_csf = adm_csf;
-    s->i4_adm_csf = i4_adm_csf;
-    s->adm_csf_den_scale = adm_csf_den_scale;
-    s->adm_csf_den_s123 = adm_csf_den_s123;
-    s->adm_cm = adm_cm;
-    s->i4_adm_cm = i4_adm_cm;
-    s->adm_dwt2_s123_combined = adm_dwt2_s123_combined;
-
-#if ARCH_X86
-    unsigned flags = vmaf_get_cpu_flags();
-    if (flags & VMAF_X86_CPU_FLAG_AVX2) {
-        if (!(w % 8)) s->dwt2_8 = adm_dwt2_8_avx2;
-        s->dwt2_16 = adm_dwt2_16_avx2;
-        s->adm_decouple = adm_decouple_avx2;
-        s->adm_decouple_s123 = adm_decouple_s123_avx2;
-        s->adm_csf = adm_csf_avx2;
-        s->i4_adm_csf = i4_adm_csf_avx2;
-        s->adm_csf_den_scale = adm_csf_den_scale_avx2;
-        s->adm_csf_den_s123 = adm_csf_den_s123_avx2;
-        s->adm_cm = adm_cm_avx2;
-        s->i4_adm_cm = i4_adm_cm_avx2;
-        s->adm_dwt2_s123_combined = adm_dwt2_s123_combined_avx2;
+    // current implementation is limited by the 16-bit data pipeline, thus
+    // cannot handle an angular frequency smaller than 1080p * 3H
+    const double nvd[2] = { s->adm_norm_view_dist, s->adm_norm_view_dist_extra };
+    for (int v = 0; v < adm_n_view_dist(s); v++) {
+        if (nvd[v] * s->adm_ref_display_height <
+            DEFAULT_ADM_NORM_VIEW_DIST * DEFAULT_ADM_REF_DISPLAY_HEIGHT)
+            return -EINVAL;
     }
-#if HAVE_AVX512
-    if (flags & VMAF_X86_CPU_FLAG_AVX512) {
-        s->dwt2_8 = adm_dwt2_8_avx512;
-        s->dwt2_16 = adm_dwt2_16_avx512;
-        s->adm_decouple = adm_decouple_avx512;
-        s->adm_decouple_s123 = adm_decouple_s123_avx512;
-        s->adm_csf = adm_csf_avx512;
-        s->i4_adm_csf = i4_adm_csf_avx512;
-        s->adm_csf_den_scale = adm_csf_den_scale_avx512;
-        s->adm_csf_den_s123 = adm_csf_den_s123_avx512;
-        s->adm_cm = adm_cm_avx512;
-        s->i4_adm_cm = i4_adm_cm_avx512;
-        s->adm_dwt2_s123_combined = adm_dwt2_s123_combined_avx512;
-    }
-#endif
-#elif ARCH_AARCH64
-    unsigned flags = vmaf_get_cpu_flags();
-    if (flags & VMAF_ARM_CPU_FLAG_NEON) {
-        if (!(w % 8)) s->dwt2_8 = adm_dwt2_8_neon;
-        s->adm_decouple = adm_decouple_neon;
-        s->adm_cm = adm_cm_neon;
-        s->i4_adm_cm = i4_adm_cm_neon;
-        s->adm_decouple_s123 = adm_decouple_s123_neon;
-        s->adm_dwt2_s123_combined = adm_dwt2_s123_combined_neon;
-    }
-#endif
 
     if (adm_buffer_alloc(&s->buf, w, h)) goto fail;
-
+    s->buf.bpc = bpc;
+    adm_init_dispatch(s);
+    s->buf.enhn_gain_limit = s->adm_enhn_gain_limit;
+    s->buf.div_lookup = div_lookup;
+    adm_csf_init(s);
     s->feature_name_dict =
         vmaf_feature_name_dict_from_provided_features(fex->provided_features,
                 fex->options, s);
@@ -3258,6 +1556,20 @@ fail:
     return -ENOMEM;
 }
 
+typedef struct {
+    const char *name;
+    double val;
+} AdmFeature;
+
+static int adm_append(VmafFeatureCollector *feature_collector, VmafDictionary *dict, unsigned index,
+                      const AdmFeature *feats, size_t n)
+{
+    int err = 0;
+    for (size_t i = 0; i < n; i++)
+        err |= vmaf_feature_collector_append_with_dict(feature_collector, dict, feats[i].name, feats[i].val, index);
+    return err;
+}
+
 static int extract(VmafFeatureExtractor *fex,
                    VmafPicture *ref_pic, VmafPicture *ref_pic_90,
                    VmafPicture *dist_pic, VmafPicture *dist_pic_90,
@@ -3269,91 +1581,49 @@ static int extract(VmafFeatureExtractor *fex,
     (void) ref_pic_90;
     (void) dist_pic_90;
 
-    // One or two viewing distances: nvd[0] primary, nvd[1] secondary (when set).
-    // Each registers under the same base feature names via its own dictionary;
-    // dict[1] renders the names with the adm_norm_view_dist_extra suffix that a
-    // second model at that distance looks up.
     // One or two viewing distances. Each registers under the same base feature
     // names via its own dictionary; dict[1] renders the names with the
     // adm_norm_view_dist_extra suffix that a second model at that distance
-    // looks up. (n_vd / nvd here mirror what integer_compute_adm derives.)
-    const int n_vd = (s->adm_norm_view_dist_extra > 0.0) ? 2 : 1;
-    const double nvd[2] = { s->adm_norm_view_dist, s->adm_norm_view_dist_extra };
+    const int n_vd = adm_n_view_dist(s);
     VmafDictionary *dict[2] = { s->feature_name_dict, s->feature_name_dict_extra };
     AdmScore out[2] = {{ 0 }};
-
-    // current implementation is limited by the 16-bit data pipeline, thus
-    // cannot handle an angular frequency smaller than 1080p * 3H
-    for (int v = 0; v < n_vd; v++) {
-        if (nvd[v] * s->adm_ref_display_height <
-            DEFAULT_ADM_NORM_VIEW_DIST * DEFAULT_ADM_REF_DISPLAY_HEIGHT)
-            return -EINVAL;
-    }
 
     integer_compute_adm(s, ref_pic, dist_pic, &s->buf, out);
 
     for (int v = 0; v < n_vd; v++) {
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "VMAF_integer_feature_adm2_score", out[v].score, index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "VMAF_integer_feature_aim_score", out[v].aim, index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "VMAF_integer_feature_adm3_score",
-                MAX(out[v].score * s->adm_dlm_weight + (1 - out[v].aim) * (1 - s->adm_dlm_weight), s->adm_min_val),
-                index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "integer_adm_scale0", out[v].scores[0] / out[v].scores[1], index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "integer_adm_scale1", out[v].scores[2] / out[v].scores[3], index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "integer_adm_scale2", out[v].scores[4] / out[v].scores[5], index);
-
-        err |= vmaf_feature_collector_append_with_dict(feature_collector,
-                dict[v], "integer_adm_scale3", out[v].scores[6] / out[v].scores[7], index);
+        const double *sc = out[v].scores;
+        const AdmFeature feats[] = {
+            { "VMAF_integer_feature_adm2_score", out[v].score },
+            { "VMAF_integer_feature_aim_score", out[v].aim },
+            { "VMAF_integer_feature_adm3_score",
+              MAX(out[v].score * s->adm_dlm_weight + (1 - out[v].aim) * (1 - s->adm_dlm_weight), s->adm_min_val) },
+            { "integer_adm_scale0", sc[0] / sc[1] },
+            { "integer_adm_scale1", sc[2] / sc[3] },
+            { "integer_adm_scale2", sc[4] / sc[5] },
+            { "integer_adm_scale3", sc[6] / sc[7] },
+        };
+        err |= adm_append(feature_collector, dict[v], index, feats, sizeof(feats) / sizeof(feats[0]));
     }
 
     if (!s->debug) return err;
 
-    const AdmScore *p = &out[0];  // debug features: primary distance only
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm", p->score, index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_num", p->num, index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_den", p->den, index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_num_scale0", p->scores[0], index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_den_scale0", p->scores[1], index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_num_scale1", p->scores[2], index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_den_scale1", p->scores[3], index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_num_scale2", p->scores[4], index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_den_scale2", p->scores[5], index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_num_scale3", p->scores[6], index);
-
-    err |= vmaf_feature_collector_append_with_dict(feature_collector,
-            s->feature_name_dict, "integer_adm_den_scale3", p->scores[7], index);
-
-    return err;
+    // debug features: primary distance only
+    const AdmScore *p = &out[0];
+    const AdmFeature debug_feats[] = {
+        { "integer_adm", p->score },
+        { "integer_adm_num", p->num },
+        { "integer_adm_den", p->den },
+        { "integer_adm_num_scale0", p->scores[0] },
+        { "integer_adm_den_scale0", p->scores[1] },
+        { "integer_adm_num_scale1", p->scores[2] },
+        { "integer_adm_den_scale1", p->scores[3] },
+        { "integer_adm_num_scale2", p->scores[4] },
+        { "integer_adm_den_scale2", p->scores[5] },
+        { "integer_adm_num_scale3", p->scores[6] },
+        { "integer_adm_den_scale3", p->scores[7] },
+    };
+    return err | adm_append(feature_collector, s->feature_name_dict, index, debug_feats,
+                            sizeof(debug_feats) / sizeof(debug_feats[0]));
 }
 
 static int close(VmafFeatureExtractor *fex)
