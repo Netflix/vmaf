@@ -24,6 +24,26 @@ static inline void div_lookup_generator() {
     }
 }
 
+/*
+ * Cube-term shift of adm_cm() at scale 0: ceil(log2(w) - sub) for the band
+ * width w, or 0 where that is not positive (w <= 8 for sub 4, w <= 4 for
+ * sub 3). Converting the negative double to uint32_t is undefined behaviour
+ * (C11 6.3.1.4).
+ */
+static inline uint32_t adm_cm_cube_shift(int w, int sub) {
+    const double shift = ceil(log2(w) - sub);
+    return shift > 0 ? (uint32_t)shift : 0;
+}
+
+/*
+ * Rounding term of a right shift by `shift`: 1 << (shift - 1), and 0 for a
+ * shift of 0. pow(2, shift - 1) on a uint32_t shift of 0 is pow(2, 2^32 - 1),
+ * and converting that infinity to uint32_t is undefined behaviour.
+ */
+static inline uint32_t adm_cm_round_term(uint32_t shift) {
+    return shift ? (uint32_t)1 << (shift - 1) : 0;
+}
+
 typedef struct adm_dwt_band_t {
     int16_t *band_a; /* Low-pass V + low-pass H. */
     int16_t *band_v; /* Low-pass V + high-pass H. */
