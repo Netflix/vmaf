@@ -373,6 +373,20 @@ class CalculateBdRateTest(unittest.TestCase):
         self.assertAlmostEqual(-0.277805026611054, bd_rate, places=8)
 
 
+    def test_calculate_bd_rate_zero_metric_bounds(self) -> None:
+        # A bound of 0.0 must restrict the integration interval like any other
+        # value instead of being treated as "not set".
+        set_a = [RdPoint(100, -20), RdPoint(200, -10), RdPoint(400, 10), RdPoint(800, 20)]
+        set_b = [RdPoint(90, -20), RdPoint(180, -10), RdPoint(400, 10), RdPoint(800, 20)]
+        full = calculate_bd_rate(set_a, set_b)
+        upper = calculate_bd_rate(set_a, set_b, max_metric=0.0)
+        lower = calculate_bd_rate(set_a, set_b, min_metric=0.0)
+        self.assertAlmostEqual(upper, calculate_bd_rate(set_a, set_b, max_metric=-1e-12), places=6)
+        self.assertAlmostEqual(lower, calculate_bd_rate(set_a, set_b, min_metric=1e-12), places=6)
+        self.assertNotAlmostEqual(upper, full, places=3)
+        self.assertNotAlmostEqual(lower, full, places=3)
+
+
 class CalculateBdRateJCTVCTest(unittest.TestCase):
     def test_calculate_bd_rate_1(self) -> None:
         score = calculate_bd_rate(
