@@ -278,10 +278,10 @@ static LABColor get_lab_color(double y, double u, double v, unsigned bpc)
     u = (u - 128. * scale) * (1. / (224. * scale));
     v = (v - 128. * scale) * (1. / (224. * scale));
 
-    // Assumes BT.709
-    double r = y + 1.28033 * v;
-    double g = y - 0.21482 * u - 0.38059 * v;
-    double b = y + 2.12798 * u;
+    // Assumes BT.709 limited-range YCbCr
+    double r = y + 1.5748 * v;
+    double g = y - 0.18733 * u - 0.46813 * v;
+    double b = y + 1.8556 * u;
 
     r = rgb_to_xyz_map(r);
     g = rgb_to_xyz_map(g);
