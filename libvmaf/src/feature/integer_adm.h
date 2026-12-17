@@ -13,6 +13,25 @@
 #include "builtin_clz.h"
 #endif
 
+/*
+ * The 15 most significant bits of `temp` and, in `*x`, how far it was shifted
+ * down to get them. Below 32768 the value is its own 15-bit form with a shift
+ * of 0. Returning it here keeps __builtin_clz(0) and negative shift counts out
+ * of the AVX2 decouple loop, which calls this on every lane before it selects.
+ */
+static inline uint16_t adm_best15_from32(uint32_t temp, int *x)
+{
+    if (temp < 32768) {
+        *x = 0;
+        return (uint16_t)temp;
+    }
+    int k = __builtin_clz(temp);
+    k = 17 - k;
+    temp = (temp + (1u << (k - 1))) >> k;
+    *x = k;
+    return (uint16_t)temp;
+}
+
 static int32_t div_lookup[65537];
 static const int32_t div_Q_factor = 1073741824; // 2^30
 
