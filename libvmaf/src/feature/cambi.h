@@ -34,48 +34,71 @@
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 #endif
 
-typedef void (*VmafRangeUpdater)(uint16_t *arr, int left, int right);
+#ifndef MASK_FILTER_SIZE
+#define MASK_FILTER_SIZE 7
+#endif
 
-void get_derivative_data_for_row(const uint16_t *image_data,
-                                  uint16_t *derivative_buffer, int width,
-                                  int height, int row, int stride);
+typedef struct CambiMaskArgs {
+    uint32_t *dp;
+    uint32_t mask_index;
+    const VmafPicture *source;
+    bool source_dither;
+    uint16_t *source_buffer;
+    uint16_t *source_max;
+} CambiMaskArgs;
 
-void decimate(VmafPicture *image, unsigned width, unsigned height);
+#define CAMBI_SOURCE_RING_ROWS 16
+#define CAMBI_SOURCE_BUFFER_ROWS (CAMBI_SOURCE_RING_ROWS + 2)
 
-void filter_mode(const VmafPicture *image, int width, int height,
-                  uint16_t *buffer);
+typedef struct CambiDecimateOut {
+    VmafPicture *image;
+    VmafPicture *mask;
+    unsigned width;
+    unsigned height;
+} CambiDecimateOut;
 
-void compute_dp_row(uint32_t *dp_curr, const uint32_t *dp_prev,
-                     const uint16_t *deriv, int width, int pad_size,
-                     bool deriv_valid);
+typedef struct CambiCList {
+    uint32_t *idx;
+    float *val;
+    uint32_t count;
+} CambiCList;
 
-void compute_mask_row(uint16_t *mask_row, const uint32_t *dp_bottom,
-                       const uint32_t *dp_top, int width, int pad_size,
-                       uint32_t mask_index);
+typedef struct CambiKernelOut {
+    const CambiDecimateOut *decimate;
+    CambiCList *list;
+} CambiKernelOut;
 
-void calculate_c_values_row(float *c_values, const uint16_t *histograms,
-                             const uint16_t *image, const uint16_t *mask,
-                             int row, int width, ptrdiff_t stride,
-                             const uint16_t num_diffs,
-                             const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                             const int *diff_weights, const int *all_diffs,
-                             const float *reciprocal_lut);
+typedef struct CambiCValueParams {
+    uint16_t window_size;
+    uint16_t num_diffs;
+    uint16_t vlt_luma;
+    uint16_t v_band_base;
+    uint16_t v_band_size;
+    const uint16_t *tvi_for_diff;
+    const int *diff_weights;
+    const int *all_diffs;
+    uint16_t *histograms;
+    uint16_t *filter_mode_buffer;
+} CambiCValueParams;
 
 void calculate_c_values(VmafPicture *pic, const VmafPicture *mask_pic,
-                         float *c_values, uint16_t *histograms,
-                         uint16_t window_size, const uint16_t num_diffs,
-                         const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                         const int *diff_weights, const int *all_diffs,
-                         int width, int height);
+                        const CambiCValueParams *prm, int width, int height,
+                        const CambiMaskArgs *mask_args, CambiKernelOut *out);
 
-int set_contrast_arrays(const uint16_t num_diffs, uint16_t **diffs_to_consider,
+void high_res_speedup_scale0(const CambiMaskArgs *mask_args, VmafPicture *mask_ring,
+                             VmafPicture *out_image, VmafPicture *out_mask,
+                             int width, int height, unsigned out_width, unsigned out_height);
+
+double spatial_pooling_list(CambiCList *list, double topk, unsigned width, unsigned height);
+
+int init_contrast_arrays(const uint16_t num_diffs, uint16_t **diffs_to_consider,
                          int **diffs_weights, int **all_diffs);
 
 int get_tvi_for_diff(int diff, double tvi_threshold, int bitdepth,
-                      VmafLumaRange luma_range, VmafEOTF eotf);
+                     VmafLumaRange luma_range, VmafEOTF eotf);
 
 int get_vlt_luma(double visibility_luminance_threshold,
-                  VmafLumaRange luma_range, VmafEOTF eotf);
+                 VmafLumaRange luma_range, VmafEOTF eotf);
 
 // Auto-generated reciprocal LUT for cambi c_value_pixel
 // reciprocal_lut[i] = 1.0f / (float)i, with [0] = 0.0f
@@ -612,120 +635,304 @@ static const float reciprocal_lut[CAMBI_RECIPROCAL_LUT_SIZE] = {
     0.000236742424f, 0.000236686391f
 };
 
-static FORCE_INLINE void update_histogram_subtract_edge(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                          int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                          const uint16_t num_diffs,
-                                                          uint16_t v_band_base, uint16_t v_band_size,
-                                                          VmafRangeUpdater dec_range_callback) {
-    if (!mask[(i - pad_size - 1) * stride + j]) return;
-    uint16_t v = image[(i - pad_size - 1) * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    dec_range_callback(&histograms[row * width], MAX(j - pad_size, 0), MIN(j + pad_size + 1, width));
+#ifdef CAMBI_KERNELS
+
+typedef struct CambiWindow {
+    uint16_t *histograms;
+    uint16_t *image;
+    uint16_t *mask;
+    ptrdiff_t stride;
+    unsigned image_row_mask;
+    unsigned mask_row_mask;
+    int width;
+    uint16_t pad_size;
+    uint16_t v_band_base;
+    uint16_t v_band_size;
+} CambiWindow;
+
+static void increment_range(uint16_t *arr, int left, int right);
+static void decrement_range(uint16_t *arr, int left, int right);
+
+static FORCE_INLINE uint16_t *window_total(const CambiWindow *w) {
+    return &w->histograms[w->v_band_size * w->width];
 }
 
-static FORCE_INLINE void update_histogram_subtract(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                          int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                          const uint16_t num_diffs,
-                                                          uint16_t v_band_base, uint16_t v_band_size,
-                                                          VmafRangeUpdater dec_range_callback) {
-    if (!mask[(i - pad_size - 1) * stride + j]) return;
-    uint16_t v = image[(i - pad_size - 1) * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    dec_range_callback(&histograms[row * width], j - pad_size, j + pad_size + 1);
+static FORCE_INLINE int window_pixel(const CambiWindow *w, int row, int j) {
+    if (!w->mask[((unsigned)row & w->mask_row_mask) * w->stride + j]) return -1;
+    const uint16_t v = w->image[((unsigned)row & w->image_row_mask) * w->stride + j];
+    return (uint16_t)(v - w->v_band_base) < w->v_band_size ? v - w->v_band_base : -1;
 }
 
-static FORCE_INLINE void update_histogram_add_edge(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                     int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                     const uint16_t num_diffs,
-                                                     uint16_t v_band_base, uint16_t v_band_size,
-                                                     VmafRangeUpdater inc_range_callback) {
-    if (!mask[(i + pad_size) * stride + j]) return;
-    uint16_t v = image[(i + pad_size) * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    inc_range_callback(&histograms[row * width], MAX(j - pad_size, 0), MIN(j + pad_size + 1, width));
+static FORCE_INLINE void update_histogram_subtract_edge(const CambiWindow *w, int i, int j) {
+    const int v = window_pixel(w, i - w->pad_size - 1, j);
+    if (v < 0) return;
+    decrement_range(&w->histograms[v * w->width],
+                    MAX(j - w->pad_size, 0), MIN(j + w->pad_size + 1, w->width));
+    decrement_range(window_total(w), MAX(j - w->pad_size, 0), MIN(j + w->pad_size + 1, w->width));
 }
 
-static FORCE_INLINE void update_histogram_add(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                     int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                     const uint16_t num_diffs,
-                                                     uint16_t v_band_base, uint16_t v_band_size,
-                                                     VmafRangeUpdater inc_range_callback) {
-    if (!mask[(i + pad_size) * stride + j]) return;
-    uint16_t v = image[(i + pad_size) * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    inc_range_callback(&histograms[row * width], j - pad_size, j + pad_size + 1);
+static FORCE_INLINE void update_histogram_subtract(const CambiWindow *w, int i, int j) {
+    const int v = window_pixel(w, i - w->pad_size - 1, j);
+    if (v < 0) return;
+    decrement_range(&w->histograms[v * w->width], j - w->pad_size, j + w->pad_size + 1);
+    decrement_range(window_total(w), j - w->pad_size, j + w->pad_size + 1);
 }
 
-static FORCE_INLINE void update_histogram_add_edge_first_pass(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                     int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                     const uint16_t num_diffs,
-                                                     uint16_t v_band_base, uint16_t v_band_size,
-                                                     VmafRangeUpdater inc_range_callback) {
-    if (!mask[i * stride + j]) return;
-    uint16_t v = image[i * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    inc_range_callback(&histograms[row * width], MAX(j - pad_size, 0), MIN(j + pad_size + 1, width));
+static FORCE_INLINE void update_histogram_add_edge(const CambiWindow *w, int i, int j) {
+    const int v = window_pixel(w, i + w->pad_size, j);
+    if (v < 0) return;
+    increment_range(&w->histograms[v * w->width],
+                    MAX(j - w->pad_size, 0), MIN(j + w->pad_size + 1, w->width));
+    increment_range(window_total(w), MAX(j - w->pad_size, 0), MIN(j + w->pad_size + 1, w->width));
 }
 
-static FORCE_INLINE void update_histogram_add_first_pass(uint16_t *histograms, uint16_t *image, uint16_t *mask,
-                                                     int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-                                                     const uint16_t num_diffs,
-                                                     uint16_t v_band_base, uint16_t v_band_size,
-                                                     VmafRangeUpdater inc_range_callback) {
-    if (!mask[i * stride + j]) return;
-    uint16_t v = image[i * stride + j];
-    if ((uint16_t)(v - v_band_base) >= v_band_size) return;
-    (void)num_diffs;
-    uint16_t row = v - v_band_base;
-    inc_range_callback(&histograms[row * width], j - pad_size, j + pad_size + 1);
+static FORCE_INLINE void update_histogram_add(const CambiWindow *w, int i, int j) {
+    const int v = window_pixel(w, i + w->pad_size, j);
+    if (v < 0) return;
+    increment_range(&w->histograms[v * w->width], j - w->pad_size, j + w->pad_size + 1);
+    increment_range(window_total(w), j - w->pad_size, j + w->pad_size + 1);
 }
 
-// Fused subtract-then-add for interior columns. Skips when both pixels are
+static FORCE_INLINE void update_histogram_add_edge_first_pass(const CambiWindow *w, int i, int j) {
+    const int v = window_pixel(w, i, j);
+    if (v < 0) return;
+    increment_range(&w->histograms[v * w->width],
+                    MAX(j - w->pad_size, 0), MIN(j + w->pad_size + 1, w->width));
+    increment_range(window_total(w), MAX(j - w->pad_size, 0), MIN(j + w->pad_size + 1, w->width));
+}
+
+static FORCE_INLINE void update_histogram_add_first_pass(const CambiWindow *w, int i, int j) {
+    const int v = window_pixel(w, i, j);
+    if (v < 0) return;
+    increment_range(&w->histograms[v * w->width], j - w->pad_size, j + w->pad_size + 1);
+    increment_range(window_total(w), j - w->pad_size, j + w->pad_size + 1);
+}
+
+static FORCE_INLINE void window_slide_pixels(const CambiWindow *w, int i, int j,
+                                             bool *sub_in, uint16_t *v_sub, bool *add_in, uint16_t *v_add) {
+    const unsigned sub_row = (unsigned)(i - w->pad_size - 1), add_row = (unsigned)(i + w->pad_size);
+    const bool sub_valid = w->mask[(sub_row & w->mask_row_mask) * w->stride + j];
+    const bool add_valid = w->mask[(add_row & w->mask_row_mask) * w->stride + j];
+    *v_sub = sub_valid ? w->image[(sub_row & w->image_row_mask) * w->stride + j] : 0;
+    *v_add = add_valid ? w->image[(add_row & w->image_row_mask) * w->stride + j] : 0;
+    *sub_in = sub_valid && (uint16_t)(*v_sub - w->v_band_base) < w->v_band_size;
+    *add_in = add_valid && (uint16_t)(*v_add - w->v_band_base) < w->v_band_size;
+}
+
 // in-band with the same value: the decrement and increment cancel exactly.
-static FORCE_INLINE void uh_slide(
-    uint16_t *histograms, uint16_t *image, uint16_t *mask,
-    int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-    uint16_t v_band_base, uint16_t v_band_size,
-    VmafRangeUpdater inc_fn, VmafRangeUpdater dec_fn) {
-
-    bool sub_valid = mask[(i - pad_size - 1) * stride + j];
-    bool add_valid = mask[(i + pad_size) * stride + j];
-    uint16_t v_sub = sub_valid ? image[(i - pad_size - 1) * stride + j] : 0;
-    uint16_t v_add = add_valid ? image[(i + pad_size) * stride + j] : 0;
-    bool sub_in = sub_valid && (uint16_t)(v_sub - v_band_base) < v_band_size;
-    bool add_in = add_valid && (uint16_t)(v_add - v_band_base) < v_band_size;
+static FORCE_INLINE void uh_slide(const CambiWindow *w, int i, int j) {
+    uint16_t v_sub, v_add;
+    bool sub_in, add_in;
+    window_slide_pixels(w, i, j, &sub_in, &v_sub, &add_in, &v_add);
     if (sub_in && add_in && v_sub == v_add) return;
-    if (sub_in) dec_fn(&histograms[(v_sub - v_band_base) * width], j - pad_size, j + pad_size + 1);
-    if (add_in) inc_fn(&histograms[(v_add - v_band_base) * width], j - pad_size, j + pad_size + 1);
+    if (sub_in)
+        decrement_range(&w->histograms[(v_sub - w->v_band_base) * w->width], j - w->pad_size, j + w->pad_size + 1);
+    if (add_in)
+        increment_range(&w->histograms[(v_add - w->v_band_base) * w->width], j - w->pad_size, j + w->pad_size + 1);
+    if (sub_in != add_in) {
+        if (sub_in) decrement_range(window_total(w), j - w->pad_size, j + w->pad_size + 1);
+        else increment_range(window_total(w), j - w->pad_size, j + w->pad_size + 1);
+    }
 }
 
 // Same as uh_slide but with clamped (edge) column ranges.
-static FORCE_INLINE void uh_slide_edge(
-    uint16_t *histograms, uint16_t *image, uint16_t *mask,
-    int i, int j, int width, ptrdiff_t stride, uint16_t pad_size,
-    uint16_t v_band_base, uint16_t v_band_size,
-    VmafRangeUpdater inc_fn, VmafRangeUpdater dec_fn) {
-
-    bool sub_valid = mask[(i - pad_size - 1) * stride + j];
-    bool add_valid = mask[(i + pad_size) * stride + j];
-    uint16_t v_sub = sub_valid ? image[(i - pad_size - 1) * stride + j] : 0;
-    uint16_t v_add = add_valid ? image[(i + pad_size) * stride + j] : 0;
-    bool sub_in = sub_valid && (uint16_t)(v_sub - v_band_base) < v_band_size;
-    bool add_in = add_valid && (uint16_t)(v_add - v_band_base) < v_band_size;
+static FORCE_INLINE void uh_slide_edge(const CambiWindow *w, int i, int j) {
+    uint16_t v_sub, v_add;
+    bool sub_in, add_in;
+    window_slide_pixels(w, i, j, &sub_in, &v_sub, &add_in, &v_add);
     if (sub_in && add_in && v_sub == v_add) return;
-    int left = MAX(j - pad_size, 0), right = MIN(j + pad_size + 1, width);
-    if (sub_in) dec_fn(&histograms[(v_sub - v_band_base) * width], left, right);
-    if (add_in) inc_fn(&histograms[(v_add - v_band_base) * width], left, right);
+    const int left = MAX(j - w->pad_size, 0), right = MIN(j + w->pad_size + 1, w->width);
+    if (sub_in) decrement_range(&w->histograms[(v_sub - w->v_band_base) * w->width], left, right);
+    if (add_in) increment_range(&w->histograms[(v_add - w->v_band_base) * w->width], left, right);
+    if (sub_in != add_in) {
+        if (sub_in) decrement_range(window_total(w), left, right);
+        else increment_range(window_total(w), left, right);
+    }
 }
+
+static inline uint16_t min3(uint16_t a, uint16_t b, uint16_t c) {
+    if (a <= b && a <= c) return a;
+    if (b <= c) return b;
+    return c;
+}
+
+static inline uint16_t mode3(uint16_t a, uint16_t b, uint16_t c) {
+    if (a == b || a == c) return a;
+    if (b == c) return b;
+    return min3(a, b, c);
+}
+
+static inline unsigned ring_mask(const VmafPicture *pic) {
+    const unsigned h = pic->h[0];
+    return (h & (h - 1)) == 0 ? h - 1 : ~0u;
+}
+
+typedef struct SourceState {
+    const uint8_t *data;
+    ptrdiff_t stride;
+    int bpc;
+    int width;
+    int height;
+    bool dither;
+    uint16_t *ring;
+    ptrdiff_t ring_stride;
+    uint16_t *raw[2];
+    int next_row;
+    uint16_t max_val;
+    uint16_t max_val_seen;
+} SourceState;
+
+static inline void source_init(SourceState *ss, const VmafPicture *pic, bool dither,
+                        uint16_t *buffer, int width, int height) {
+    ss->data = pic->data[0];
+    ss->stride = pic->stride[0];
+    ss->bpc = pic->bpc;
+    ss->width = width;
+    ss->height = height;
+    ss->dither = dither;
+    ss->ring_stride = (width + 31) & ~31;
+    ss->ring = buffer;
+    ss->raw[0] = buffer + (size_t)CAMBI_SOURCE_RING_ROWS * ss->ring_stride;
+    ss->raw[1] = ss->raw[0] + ss->ring_stride;
+    ss->next_row = 0;
+    ss->max_val = pic->bpc >= 16 ? 0xFFFF : (uint16_t)((1 << pic->bpc) - 1);
+    ss->max_val_seen = 0;
+}
+
+typedef struct FilterModeState {
+    uint16_t *data;
+    ptrdiff_t stride;
+    unsigned row_mask;
+    const uint16_t *src;
+    ptrdiff_t src_stride;
+    unsigned src_row_mask;
+    int width;
+    int height;
+    uint16_t *buffer;
+    int next_i;
+    int curr_line;
+} FilterModeState;
+
+static inline void filter_mode_init(FilterModeState *st, const VmafPicture *image,
+                             const SourceState *source, int width, int height, uint16_t *buffer) {
+    st->data = image->data[0];
+    st->stride = image->stride[0] >> 1;
+    st->row_mask = ring_mask(image);
+    st->src = source ? source->ring : st->data;
+    st->src_stride = source ? source->ring_stride : st->stride;
+    st->src_row_mask = source ? (unsigned)(CAMBI_SOURCE_RING_ROWS - 1) : st->row_mask;
+    st->width = width;
+    st->height = height;
+    st->buffer = buffer;
+    st->next_i = 0;
+    st->curr_line = 0;
+}
+
+typedef struct SpatialMaskState {
+    const uint16_t *image;
+    uint16_t *mask;
+    unsigned mask_row_mask;
+    unsigned image_row_mask;
+    ptrdiff_t stride;
+    ptrdiff_t mask_stride;
+    SourceState *source;
+    int width;
+    int height;
+    int pad;
+    uint8_t *dbuf;
+    uint8_t *ring;
+    uint8_t *vsum;
+    uint32_t mask_index;
+    int next_i;
+} SpatialMaskState;
+
+static void decimate_row(const uint16_t *src, uint16_t *dst, unsigned width);
+static void source_run(SourceState *ss, int upto);
+static void spatial_mask_row(SpatialMaskState *st, int i, bool output);
+
+static inline void spatial_mask_init(SpatialMaskState *st, const VmafPicture *mask,
+                              const CambiMaskArgs *args, SourceState *source, int width, int height) {
+    st->source = source;
+    st->image = source->ring;
+    st->stride = source->ring_stride;
+    st->image_row_mask = CAMBI_SOURCE_RING_ROWS - 1;
+    st->mask = mask->data[0];
+    st->mask_row_mask = ring_mask(mask);
+    st->mask_stride = mask->stride[0] >> 1;
+    st->width = width;
+    st->height = height;
+    st->pad = MASK_FILTER_SIZE >> 1;
+    st->mask_index = args->mask_index;
+
+    uint8_t *scratch = (uint8_t *)args->dp;
+    st->dbuf = scratch;
+    st->ring = st->dbuf + width + 2 * st->pad;
+    st->vsum = st->ring + (size_t)MASK_FILTER_SIZE * width;
+    memset(scratch, 0, (size_t)(width + 2 * st->pad) + (size_t)(MASK_FILTER_SIZE + 1) * width);
+
+    source_run(source, st->pad);
+    for (int i = 0; i < st->pad; i++)
+        spatial_mask_row(st, i, false);
+    st->next_i = st->pad;
+}
+
+static inline void spatial_mask_advance(SpatialMaskState *st, int upto) {
+    if (upto > st->height + st->pad - 1) upto = st->height + st->pad - 1;
+    source_run(st->source, upto + 1);
+    for (int i = st->next_i; i <= upto; i++)
+        spatial_mask_row(st, i, true);
+    if (upto + 1 > st->next_i) st->next_i = upto + 1;
+}
+
+static inline void decimate_picture_row(const VmafPicture *src, const VmafPicture *dst, int j,
+                                        unsigned width) {
+    const uint16_t *src_row = (const uint16_t *)src->data[0] +
+                              (ptrdiff_t)(((unsigned)(2 * j)) & ring_mask(src)) * (src->stride[0] >> 1);
+    decimate_row(src_row, (uint16_t *)dst->data[0] + (ptrdiff_t)j * (dst->stride[0] >> 1), width);
+}
+
+static inline void decimate(const CambiDecimateOut *dec, int *next_out, const VmafPicture *image,
+                     const VmafPicture *mask, const FilterModeState *fm,
+                     const SpatialMaskState *ms, int height, int keep) {
+    int final_rows = fm->next_i >= height ? height : fm->next_i - 1;
+    if (ms) {
+        const int mask_rows = ms->next_i - ms->pad;
+        if (mask_rows < final_rows) final_rows = mask_rows;
+    }
+    const int limit = dec->image == image ? keep : (int)dec->height;
+    int j = *next_out;
+    for (; j < (int)dec->height && j < limit && 2 * j < final_rows; j++) {
+        decimate_picture_row(image, dec->image, j, dec->width);
+        decimate_picture_row(mask, dec->mask, j, dec->width);
+    }
+    *next_out = j;
+}
+
+static FORCE_INLINE float calculate_c_value_pixel(const CambiWindow *w, const CambiCValueParams *prm,
+                                                  const uint16_t *image_row, const uint16_t *mask_row,
+                                                  int col) {
+    if (!mask_row[col]) return 0.0f;
+    const uint16_t value = (uint16_t)(image_row[col] + prm->num_diffs);
+    const int compact_v_signed = (int)image_row[col] - (int)prm->v_band_base;
+    if ((unsigned)compact_v_signed >= prm->v_band_size) return 0.0f;
+    const uint16_t p_0 = w->histograms[(uint16_t)compact_v_signed * w->width + col];
+    if (p_0 == window_total(w)[col]) return 0.0f;
+    float c_v = 0.0f;
+    for (int d = 0; d < prm->num_diffs; d++) {
+        if ((value <= prm->tvi_for_diff[d]) &&
+            ((value + prm->all_diffs[prm->num_diffs + d + 1]) > prm->vlt_luma)) {
+            const int idx1 = compact_v_signed + prm->all_diffs[prm->num_diffs + d + 1];
+            const int idx2 = compact_v_signed + prm->all_diffs[prm->num_diffs - d - 1];
+            const uint16_t p_1 = w->histograms[idx1 * w->width + col];
+            const uint16_t p_2 = (idx2 >= 0) ? w->histograms[idx2 * w->width + col] : 0;
+            const uint16_t p_max = (p_1 > p_2) ? p_1 : p_2;
+            const float val = (float)(prm->diff_weights[d] * p_0 * p_max) * reciprocal_lut[p_max + p_0];
+            if (val > c_v) c_v = val;
+        }
+    }
+    return c_v;
+}
+
+#endif /* CAMBI_KERNELS */
 
 #endif /* FEATURE_CAMBI_H_ */
