@@ -20,34 +20,17 @@
 #define X86_AVX2_CAMBI_H_
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
-struct VmafPicture;
-void decimate_avx2(struct VmafPicture *image, unsigned width, unsigned height);
-void filter_mode_avx2(const struct VmafPicture *image, int width, int height, uint16_t *buffer);
+#include "feature/cambi.h"
 
-void compute_dp_row_avx2(uint32_t *dp_curr, const uint32_t *dp_prev,
-                         const uint16_t *deriv, int width, int pad_size, bool deriv_valid);
+void high_res_speedup_scale0_avx2(const CambiMaskArgs *mask_args, VmafPicture *mask_ring,
+                                  VmafPicture *out_image, VmafPicture *out_mask,
+                                  int width, int height, unsigned out_width, unsigned out_height);
 
-void compute_mask_row_avx2(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
-                           int width, int pad_size, uint32_t mask_index);
-
-void cambi_increment_range_avx2(uint16_t *arr, int left, int right);
-
-void cambi_decrement_range_avx2(uint16_t *arr, int left, int right);
-
-void get_derivative_data_for_row_avx2(const uint16_t *image_data, uint16_t *derivative_buffer, int width, int height, int row, int stride);
-
-void calculate_c_values_row_avx2(
-    float *c_values, const uint16_t *histograms, const uint16_t *image, const uint16_t *mask,
-    int row, int width, ptrdiff_t stride,
-    const uint16_t num_diffs, const uint16_t *tvi_thresholds, uint16_t vlt_luma,
-    const int *diff_weights, const int *all_diffs,
-    const float *reciprocal_lut);
-
-void calculate_c_values_avx2(struct VmafPicture *pic, const struct VmafPicture *mask_pic,
-                             float *c_values, uint16_t *histograms, uint16_t window_size,
-                             const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                             const int *diff_weights, const int *all_diffs, int width, int height);
+void calculate_c_values_avx2(VmafPicture *pic, const VmafPicture *mask_pic,
+                             const CambiCValueParams *prm, int width, int height,
+                             const CambiMaskArgs *mask_args, CambiKernelOut *out);
 
 #endif /* X86_AVX2_CAMBI_H_ */

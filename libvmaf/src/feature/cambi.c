@@ -16,6 +16,9 @@
  *
  */
 
+#define CAMBI_KERNELS
+
+#include <limits.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -77,7 +80,6 @@ static const int g_contrast_weights[32] = {1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7
                                            8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9};
 
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
-#define MIN(x, y) (((x) < (y)) ? (x) : (y))
 #define CLAMP(x, low, high) (((x) > (high)) ? (high) : (((x) < (low)) ? (low) : (x)))
 #define SWAP_FLOATS(x, y) \
     {                     \
@@ -87,43 +89,37 @@ static const int g_contrast_weights[32] = {1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7
     }
 
 #define PICS_BUFFER_SIZE 2
-#define MASK_FILTER_SIZE 7
 
 #include "cambi.h"
 
 typedef struct CambiBuffers {
-    float *c_values;
     uint32_t *mask_dp;
     uint16_t *c_values_histograms;
     uint16_t *filter_mode_buffer;
     uint16_t *diffs_to_consider;
     uint16_t *tvi_for_diff;
-    uint16_t *derivative_buffer;
     int *diff_weights;
     int *all_diffs;
     uint16_t v_band_base;
     uint16_t v_band_size;
 } CambiBuffers;
 
-typedef void (*VmafDerivativeCalculator)(const uint16_t *image_data, uint16_t *derivative_buffer, int width, int height, int row, int stride);
-typedef void (*VmafFilterMode)(const VmafPicture *image, int width, int height, uint16_t *buffer);
-typedef void (*VmafDecimate)(VmafPicture *image, unsigned width, unsigned height);
+typedef void (*VmafHighResSpeedupScale0)(const CambiMaskArgs *mask_args, VmafPicture *mask_ring,
+                                         VmafPicture *out_image, VmafPicture *out_mask,
+                                         int width, int height, unsigned out_width, unsigned out_height);
 typedef void (*VmafCalcCValues)(VmafPicture *pic, const VmafPicture *mask_pic,
-                                float *c_values, uint16_t *histograms, uint16_t window_size,
-                                const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                                const int *diff_weights, const int *all_diffs, int width, int height);
-typedef void (*VmafComputeDpRow)(uint32_t *dp_curr, const uint32_t *dp_prev,
-                                 const uint16_t *deriv, int width, int pad_size, bool deriv_valid);
-typedef void (*VmafComputeMaskRow)(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
-                                   int width, int pad_size, uint32_t mask_index);
-
-void compute_dp_row(uint32_t *dp_curr, const uint32_t *dp_prev,
-                    const uint16_t *deriv, int width, int pad_size, bool deriv_valid);
-void compute_mask_row(uint16_t *mask_row, const uint32_t *dp_bottom, const uint32_t *dp_top,
-                      int width, int pad_size, uint32_t mask_index);
+                                     const CambiCValueParams *prm, int width, int height,
+                                     const CambiMaskArgs *mask_args, CambiKernelOut *out);
 
 typedef struct CambiState {
     VmafPicture pics[PICS_BUFFER_SIZE];
+    VmafPicture mask_ring;
+    VmafHighResSpeedupScale0 high_res_speedup_scale0;
+    CambiCList clist;
+    VmafPicture image_ring;
+    VmafPicture resampled;
+    bool use_resampled;
+    uint16_t *source_buffer;
     unsigned enc_width;
     unsigned enc_height;
     unsigned enc_bitdepth;
@@ -142,16 +138,16 @@ typedef struct CambiState {
     char *eotf;
     char *cambi_eotf;
     bool full_ref;
-    int cambi_high_res_speedup;
+    int high_res_speedup;
 
     FILE *heatmaps_files[NUM_SCALES];
-    VmafDerivativeCalculator derivative_callback;
-    VmafCalcCValues calc_c_values_callback;
-    VmafFilterMode filter_mode_callback;
-    VmafDecimate decimate_callback;
-    VmafComputeDpRow compute_dp_row_callback;
-    VmafComputeMaskRow compute_mask_row_callback;
+    uint16_t *heatmap_row;
+    VmafCalcCValues calculate_c_values;
     CambiBuffers buffers;
+    CambiCValueParams prm[2];
+    CambiMaskArgs mask_args[2];
+    uint16_t source_max;
+    double pooling_topk;
     VmafDictionary *feature_name_dict;
 } CambiState;
 
@@ -245,7 +241,8 @@ static const VmafOption options[] = {
     },
     {
         .name = "cambi_topk",
-        .help = "Ratio of pixels for the spatial pooling computation, must be 0 < cambi_topk <= 1.0",
+        .help = "Ratio of pixels for the spatial pooling computation, "
+                "must be 0 < cambi_topk <= 1.0",
         .offset = offsetof(CambiState, cambi_topk),
         .type = VMAF_OPT_TYPE_DOUBLE,
         .default_val.d = DEFAULT_CAMBI_TOPK_POOLING,
@@ -298,14 +295,16 @@ static const VmafOption options[] = {
     },
     {
         .name = "full_ref",
-        .help = "If true, CAMBI will be run in full-reference mode and will be computed on both the reference and distorted inputs",
+        .help = "If true, CAMBI will be run in full-reference mode and will be "
+                "computed on both the reference and distorted inputs",
         .offset = offsetof(CambiState, full_ref),
         .type = VMAF_OPT_TYPE_BOOL,
         .default_val.b = DEFAULT_CAMBI_FULL_REF_FLAG,
     },
     {
         .name = "eotf",
-        .help = "Determines the EOTF used to compute the visibility thresholds. Possible values: ['bt1886', 'pq']. Default: 'bt1886'",
+        .help = "Determines the EOTF used to compute the visibility thresholds. "
+                "Possible values: ['bt1886', 'pq']. Default: 'bt1886'",
         .offset = offsetof(CambiState, eotf),
         .type = VMAF_OPT_TYPE_STRING,
         .default_val.s = DEFAULT_CAMBI_EOTF,
@@ -313,7 +312,9 @@ static const VmafOption options[] = {
     },
     {
         .name = "cambi_eotf",
-        .help = "Determines the EOTF used to compute the visibility thresholds. Possible values: ['bt1886', 'pq']. Default: 'bt1886'. If both eotf and cambi_eotf are set, cambi_eotf takes precedence.",
+        .help = "Determines the EOTF used to compute the visibility thresholds. "
+                "Possible values: ['bt1886', 'pq']. Default: 'bt1886'. "
+                "If both eotf and cambi_eotf are set, cambi_eotf takes precedence.",
         .offset = offsetof(CambiState, cambi_eotf),
         .type = VMAF_OPT_TYPE_STRING,
         .default_val.s = DEFAULT_CAMBI_EOTF,
@@ -325,7 +326,7 @@ static const VmafOption options[] = {
         .help = "Speed up the processing by downsampling post spatial mask for resolutions >= 1080p. "
                 "Min speed-up resolution possible values: [1080, 1440, 2160, 0]. Default: 0 (not applied)"
                 "Note some loss of accuracy is expected with this speedup.",
-        .offset = offsetof(CambiState, cambi_high_res_speedup),
+        .offset = offsetof(CambiState, high_res_speedup),
         .type = VMAF_OPT_TYPE_INT,
         .default_val.i = DEFAULT_CAMBI_HIGH_RES_SPEEDUP,
         .min = 0,
@@ -399,35 +400,28 @@ int get_tvi_for_diff(int diff, double tvi_threshold, int bitdepth, VmafLumaRange
 
 int get_vlt_luma(double visibility_luminance_threshold, VmafLumaRange luma_range, VmafEOTF eotf) {
     // find the smallest luma value above the visibility_luminance_threshold
-
     uint16_t sample = luma_range.foot;
-
-    while (vmaf_luminance_get_luminance(sample, luma_range, eotf) < visibility_luminance_threshold) {
+    while (vmaf_luminance_get_luminance(sample, luma_range, eotf) < visibility_luminance_threshold)
         sample++;
-    }
-    if (sample == luma_range.foot) {
-        return 0;
-    } else {
-        return sample;
-    }
+    return sample == luma_range.foot ? 0 : sample;
 }
 
 static FORCE_INLINE void adjust_window_size(uint16_t *window_size,
                                             unsigned input_width,
                                             unsigned input_height,
-                                            bool cambi_high_res_speedup)
+                                            bool high_res_speedup)
 {
     // Adjustment weight: (input_width + input_height) / (CAMBI_4K_WIDTH + CAMBI_4K_HEIGHT)
     (*window_size) = (((*window_size) * (input_width+input_height)) / 375) >> 4;
-    if (cambi_high_res_speedup) {
+    if (high_res_speedup) {
         (*window_size) = ((*window_size) + 1) >> 1;
     }
     // round up to odd
     *window_size |= 1;
 }
 
-int set_contrast_arrays(const uint16_t num_diffs, uint16_t **diffs_to_consider,
-                               int **diffs_weights, int **all_diffs)
+int init_contrast_arrays(const uint16_t num_diffs, uint16_t **diffs_to_consider,
+                         int **diffs_weights, int **all_diffs)
 {
     *diffs_to_consider = aligned_malloc(ALIGN_CEIL(sizeof(uint16_t)) * num_diffs, 16);
     if (!(*diffs_to_consider)) return -ENOMEM;
@@ -450,496 +444,23 @@ int set_contrast_arrays(const uint16_t num_diffs, uint16_t **diffs_to_consider,
 }
 
 static void increment_range(uint16_t *arr, int left, int right) {
-    for (int i = left; i < right; i++) {
-        arr[i]++;
-    }
+    for (int i = left; i < right; i++) arr[i]++;
 }
 
 static void decrement_range(uint16_t *arr, int left, int right) {
-    for (int i = left; i < right; i++) {
-        arr[i]--;
-    }
-}
-
-void get_derivative_data_for_row(const uint16_t *image_data, uint16_t *derivative_buffer, int width, int height, int row, int stride) {
-    for (int col = 0; col < width; col++) {
-        bool horizontal_derivative = (col == width - 1 || image_data[row * stride + col] == image_data[row * stride + col + 1]);
-        bool vertical_derivative = (row == height - 1 || image_data[row * stride + col] == image_data[(row + 1) * stride + col]);
-        derivative_buffer[col] = horizontal_derivative && vertical_derivative;
-    }
-}
-
-#ifdef _WIN32
-    #define PATH_SEPARATOR '\\'
-#else
-    #define PATH_SEPARATOR '/'
-#endif
-
-static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
-                unsigned bpc, unsigned w, unsigned h) {
-    (void)pix_fmt;
-
-    CambiState *s = fex->priv;
-
-    s->feature_name_dict =
-        vmaf_feature_name_dict_from_provided_features(fex->provided_features, fex->options, s);
-    if (!s->feature_name_dict)
-        return -ENOMEM;
-
-    if (s->enc_bitdepth == 0) {
-        s->enc_bitdepth = bpc;
-    }
-    if (s->enc_width == 0 || s->enc_height == 0) {
-        s->enc_width = w;
-        s->enc_height = h;
-    }
-    if (s->src_width == 0 || s->src_height == 0) {
-        s->src_width = w;
-        s->src_height = h;
-    }
-
-    // if the encode had been downscaled, there is no need to upscale it back to the encoding resolution
-    if (s->enc_height > h || s->enc_width > w) {
-        s->enc_width = w;
-        s->enc_height = h;
-    }
-
-    if (s->enc_width < CAMBI_MIN_WIDTH_HEIGHT && s->enc_height < CAMBI_MIN_WIDTH_HEIGHT) {
-        return -EINVAL;
-    }
-    if (s->src_width < CAMBI_MIN_WIDTH_HEIGHT && s->src_height < CAMBI_MIN_WIDTH_HEIGHT) {
-        return -EINVAL;
-    }
-    if (s->src_width > s->enc_width && s->src_height < s->enc_height) {
-        return -EINVAL;
-    }
-    if (s->src_width < s->enc_width && s->src_height > s->enc_height) {
-        return -EINVAL;
-    }
-
-    int enc_pix = s->enc_width * s->enc_height;
-    switch (s->cambi_high_res_speedup) {
-        case 1080:
-            if (enc_pix < CAMBI_HIGH_RES_SPEEDUP_THRESHOLD_1080p) {
-                s->cambi_high_res_speedup = 0;
-            }
-            break;
-        case 1440:
-            if (enc_pix < CAMBI_HIGH_RES_SPEEDUP_THRESHOLD_1440p) {
-                s->cambi_high_res_speedup = 0;
-            }
-            break;
-        case 2160:
-            if (enc_pix < CAMBI_HIGH_RES_SPEEDUP_THRESHOLD_2160p) {
-                s->cambi_high_res_speedup = 0;
-            }
-            break;
-        default:
-            s->cambi_high_res_speedup = 0;
-    }
-
-    int alloc_w = s->full_ref ? MAX(s->src_width, s->enc_width) : s->enc_width;
-    int alloc_h = s->full_ref ? MAX(s->src_height, s->enc_height) : s->enc_height;
-
-    int err = 0;
-    for (unsigned i = 0; i < PICS_BUFFER_SIZE; i++) {
-        err |= vmaf_picture_alloc(&s->pics[i], VMAF_PIX_FMT_YUV400P, 10, alloc_w, alloc_h);
-    }
-    if (err) return err;
-
-    const int num_diffs = 1 << s->max_log_contrast;
-
-    set_contrast_arrays(num_diffs, &s->buffers.diffs_to_consider, &s->buffers.diff_weights, &s->buffers.all_diffs);
-
-    VmafLumaRange luma_range;
-    err = vmaf_luminance_init_luma_range(&luma_range, 10, VMAF_PIXEL_RANGE_LIMITED);
-    if (err) return err;
-
-    /* use cambi_eotf if it has a non-default value, else use eotf */
-    const char *effective_eotf;
-    if (strcmp(s->cambi_eotf, DEFAULT_CAMBI_EOTF) != 0) {
-        effective_eotf = s->cambi_eotf;
-    } else {
-        effective_eotf = s->eotf;
-    }
-
-    VmafEOTF eotf;
-    err = vmaf_luminance_init_eotf(&eotf, effective_eotf);
-    if (err) return err;
-
-    s->buffers.tvi_for_diff = aligned_malloc(ALIGN_CEIL(sizeof(uint16_t)) * num_diffs, 16);
-    if (!s->buffers.tvi_for_diff) return -ENOMEM;
-    for (int d = 0; d < num_diffs; d++) {
-        s->buffers.tvi_for_diff[d] = get_tvi_for_diff(s->buffers.diffs_to_consider[d], s->tvi_threshold, 10, luma_range, eotf);
-        s->buffers.tvi_for_diff[d] += num_diffs;
-    }
-
-    // get the largest luma value below cambi_vis_lum_threshold
-    s->vlt_luma = get_vlt_luma(s->cambi_vis_lum_threshold, luma_range, eotf);
-
-    s->src_window_size = s->window_size;
-    adjust_window_size(&s->window_size, s->enc_width, s->enc_height, (bool) s->cambi_high_res_speedup);
-    adjust_window_size(&s->src_window_size, s->src_width, s->src_height, (bool) s->cambi_high_res_speedup);
-
-    int max_window = MAX(s->window_size, s->src_window_size);
-    if (max_window * max_window >= CAMBI_RECIPROCAL_LUT_SIZE) {
-        vmaf_log(VMAF_LOG_LEVEL_ERROR,
-            "cambi: window_size %d too large for reciprocal LUT\n", max_window);
-        return -EINVAL;
-    }
-
-    s->buffers.c_values = aligned_malloc(ALIGN_CEIL(alloc_w * sizeof(float)) * alloc_h, 32);
-    if (!s->buffers.c_values) return -ENOMEM;
-
-    {
-        int v_lo_signed = (int)s->vlt_luma - 3 * (int)num_diffs + 1;
-        s->buffers.v_band_base = v_lo_signed > 0 ? (uint16_t)v_lo_signed : 0;
-        s->buffers.v_band_size = s->buffers.tvi_for_diff[num_diffs - 1] + 1 - s->buffers.v_band_base;
-    }
-    s->buffers.c_values_histograms = aligned_malloc(ALIGN_CEIL(alloc_w * s->buffers.v_band_size * sizeof(uint16_t)), 32);
-    if (!s->buffers.c_values_histograms) return -ENOMEM;
-
-    int pad_size = MASK_FILTER_SIZE >> 1;
-    int dp_width = alloc_w + 2 * pad_size + 1;
-    int dp_height = 2 * pad_size + 2;
-
-    s->buffers.mask_dp = aligned_malloc(ALIGN_CEIL(dp_height * dp_width * sizeof(uint32_t)), 32);
-    if (!s->buffers.mask_dp) return -ENOMEM;
-    s->buffers.filter_mode_buffer = aligned_malloc(ALIGN_CEIL(3 * alloc_w * sizeof(uint16_t)), 32);
-    if (!s->buffers.filter_mode_buffer) return -ENOMEM;
-    s->buffers.derivative_buffer = aligned_malloc(ALIGN_CEIL(alloc_w * sizeof(uint16_t)), 32);
-    if (!s->buffers.derivative_buffer) return -ENOMEM;
-
-    if (s->heatmaps_path) {
-        int err = mkdirp(s->heatmaps_path, 0770);
-        if (err) return -EINVAL;
-        char path[1024] = { 0 };
-        int scaled_w = s->enc_width;
-        int scaled_h = s->enc_height;
-        for (int scale = 0; scale < NUM_SCALES; scale++) {
-            snprintf(path, sizeof(path), "%s%ccambi_heatmap_scale_%d_%dx%d_16b.gray",
-                     s->heatmaps_path, PATH_SEPARATOR, scale, scaled_w, scaled_h);
-            s->heatmaps_files[scale] = fopen(path, "w");
-            if (!s->heatmaps_files[scale]) {
-                vmaf_log(VMAF_LOG_LEVEL_ERROR,
-                "cambi: could not open heatmaps_path: %s\n", path);
-                return -EINVAL;
-            }
-            scaled_w = (scaled_w + 1) >> 1;
-            scaled_h = (scaled_h + 1) >> 1;
-        }
-    }
-
-    s->derivative_callback = get_derivative_data_for_row;
-    s->calc_c_values_callback = calculate_c_values;
-    s->filter_mode_callback = filter_mode;
-    s->decimate_callback = decimate;
-    s->compute_dp_row_callback = compute_dp_row;
-    s->compute_mask_row_callback = compute_mask_row;
-
-#if ARCH_X86
-    unsigned flags = vmaf_get_cpu_flags();
-    if (flags & VMAF_X86_CPU_FLAG_AVX2) {
-        s->derivative_callback = get_derivative_data_for_row_avx2;
-        s->calc_c_values_callback = calculate_c_values_avx2;
-        s->filter_mode_callback = filter_mode_avx2;
-        s->decimate_callback = decimate_avx2;
-        s->compute_dp_row_callback = compute_dp_row_avx2;
-        s->compute_mask_row_callback = compute_mask_row_avx2;
-    }
-#endif
-
-    return err;
-}
-
-/* Preprocessing functions */
-
-// For bitdepths <= 8.
-static void decimate_generic_uint8_and_convert_to_10b(const VmafPicture *pic, VmafPicture *out_pic, unsigned out_w, unsigned out_h) {
-    uint8_t *data = pic->data[0];
-    uint16_t *out_data = out_pic->data[0];
-    ptrdiff_t stride = pic->stride[0];
-    ptrdiff_t out_stride = out_pic->stride[0] >> 1;
-    unsigned in_w = pic->w[0];
-    unsigned in_h = pic->h[0];
-
-    int shift_factor = 10 - pic->bpc;
-
-    // if the input and output sizes are the same
-    if (in_w == out_w && in_h == out_h){
-        for (unsigned i = 0; i < out_h; i++) {
-            for (unsigned j = 0; j < out_w; j++) {
-                out_data[i * out_stride + j] = data[i * stride + j] << shift_factor;
-            }
-        }
-        return;
-    }
-
-    float ratio_x = (float)in_w / out_w;
-    float ratio_y = (float)in_h / out_h;
-
-    float start_x = ratio_x / 2 - 0.5;
-    float start_y = ratio_y / 2 - 0.5;
-
-    float y = start_y;
-    for (unsigned i = 0; i < out_h; i++) {
-        unsigned ori_y = (int)(y + 0.5);
-        float x = start_x;
-        for (unsigned j = 0; j < out_w; j++) {
-            unsigned ori_x = (int)(x + 0.5);
-            out_data[i * out_stride + j] = data[ori_y * stride + ori_x] << shift_factor;
-            x += ratio_x;
-        }
-        y += ratio_y;
-    }
-}
-
-// For the special case of bitdepth 9, which doesn't fit into uint8_t but has to be upscaled to 10b.
-static void decimate_generic_9b_and_convert_to_10b(const VmafPicture *pic, VmafPicture *out_pic, unsigned out_w, unsigned out_h) {
-    uint16_t *data = pic->data[0];
-    uint16_t *out_data = out_pic->data[0];
-    ptrdiff_t stride = pic->stride[0] >> 1;
-    ptrdiff_t out_stride = out_pic->stride[0] >> 1;
-    unsigned in_w = pic->w[0];
-    unsigned in_h = pic->h[0];
-
-    // if the input and output sizes are the same
-    if (in_w == out_w && in_h == out_h) {
-        for (unsigned i = 0; i < out_h; i++) {
-            for (unsigned j = 0; j < out_w; j++) {
-                out_data[i * out_stride + j] = data[i * stride + j] << 1;
-            }
-        }
-        return;
-    }
-
-    float ratio_x = (float)in_w / out_w;
-    float ratio_y = (float)in_h / out_h;
-
-    float start_x = ratio_x / 2 - 0.5;
-    float start_y = ratio_y / 2 - 0.5;
-
-    float y = start_y;
-    for (unsigned i = 0; i < out_h; i++) {
-        unsigned ori_y = (int)(y + 0.5);
-        float x = start_x;
-        for (unsigned j = 0; j < out_w; j++) {
-            unsigned ori_x = (int)(x + 0.5);
-            out_data[i * out_stride + j] = data[ori_y * stride + ori_x] << 1;
-            x += ratio_x;
-        }
-        y += ratio_y;
-    }
-}
-
-// For bitdepths >= 10.
-static void decimate_generic_uint16_and_convert_to_10b(const VmafPicture *pic, VmafPicture *out_pic, unsigned out_w, unsigned out_h) {
-    uint16_t *data = pic->data[0];
-    uint16_t *out_data = out_pic->data[0];
-    ptrdiff_t stride = pic->stride[0] >> 1;
-    ptrdiff_t out_stride = out_pic->stride[0] >> 1;
-    unsigned in_w = pic->w[0];
-    unsigned in_h = pic->h[0];
-
-    int shift_factor = pic->bpc - 10;
-    int rounding_offset = shift_factor == 0 ? 0 : 1 << (shift_factor - 1);
-
-    // if the input and output sizes are the same
-    if (in_w == out_w && in_h == out_h) {
-        if (pic->bpc == 10) {
-            // memcpy is faster in case the original bitdepth is already 10
-            if (stride == out_stride) {
-                memcpy(out_data, data, stride * out_h * sizeof(uint16_t));
-            } else {
-                for (unsigned i = 0; i < out_h; i++)
-                    memcpy(out_data + i * out_stride, data + i * stride, out_w * sizeof(uint16_t));
-            }
-        }
-        else {
-            for (unsigned i = 0; i < out_h; i++) {
-                for (unsigned j = 0; j < out_w; j++) {
-                    out_data[i * out_stride + j] = (data[i * stride + j] + rounding_offset) >> shift_factor;
-                }
-            }
-        }
-        return;
-    }
-
-    float ratio_x = (float)in_w / out_w;
-    float ratio_y = (float)in_h / out_h;
-
-    float start_x = ratio_x / 2 - 0.5;
-    float start_y = ratio_y / 2 - 0.5;
-
-    float y = start_y;
-    for (unsigned i = 0; i < out_h; i++) {
-        unsigned ori_y = (int)(y + 0.5);
-        float x = start_x;
-        for (unsigned j = 0; j < out_w; j++) {
-            unsigned ori_x = (int)(x + 0.5);
-            out_data[i * out_stride + j] = (data[ori_y * stride + ori_x] + rounding_offset) >> shift_factor;
-            x += ratio_x;
-        }
-        y += ratio_y;
-    }
-}
-
-static void anti_dithering_filter(VmafPicture *pic, unsigned width, unsigned height) {
-    uint16_t *data = pic->data[0];
-    int stride = pic->stride[0] >> 1;
-
-    for (unsigned i = 0; i < height - 1; i++) {
-        for (unsigned j = 0; j < width - 1; j++) {
-            data[i * stride + j] = (data[i * stride + j] +
-                                    data[i * stride + j + 1] +
-                                    data[(i + 1) * stride + j] +
-                                    data[(i + 1) * stride + j + 1]) >> 2;
-        }
-
-        // Last column
-        unsigned j = width - 1;
-        data[i * stride + j] = (data[i * stride + j] +
-                                data[(i + 1) * stride + j]) >> 1;
-    }
-
-    // Last row
-    unsigned i = height - 1;
-    for (unsigned j = 0; j < width - 1; j++) {
-        data[i * stride + j] = (data[i * stride + j] +
-                                data[i * stride + j + 1]) >> 1;
-    }
-}
-
-static int validate_image_lbd(const VmafPicture *pic) {
-    int bpc = pic->bpc;
-    if (bpc == 8) return 0;
-    uint8_t max_val = (1 << bpc) - 1;
-    int channel = 0;
-    uint8_t *data = (uint8_t *)pic->data[channel];
-    size_t stride = pic->stride[channel];
-    for (unsigned i = 0; i < pic->h[channel]; i++) {
-        for (unsigned j = 0; j < pic->w[channel]; j++) {
-            if (data[i * stride + j] > max_val) {
-                vmaf_log(
-                    VMAF_LOG_LEVEL_ERROR,
-                    "Invalid input. The input contains values greater than %d, which exceeds the maximum value for a %d-bit depth format.",
-                    max_val, bpc
-                );
-                return -EINVAL;
-            }
-        }
-    }
-    return 0;
-}
-
-static int validate_image_hbd(const VmafPicture *pic) {
-    int bpc = pic->bpc;
-    if (bpc == 16) return 0;
-    uint16_t max_val = (1 << bpc) - 1;
-    int channel = 0;
-    uint16_t *data = (uint16_t *)pic->data[channel];
-    size_t stride = pic->stride[channel] / 2;
-    for (unsigned i = 0; i < pic->h[channel]; i++) {
-        const uint16_t *row = data + i * stride;
-        uint16_t row_max = 0;
-        for (unsigned j = 0; j < pic->w[channel]; j++) {
-            row_max = row[j] > row_max ? row[j] : row_max;
-        }
-        if (row_max > max_val) {
-            vmaf_log(
-                VMAF_LOG_LEVEL_ERROR,
-                "Invalid input. The input contains values greater than %d, which exceeds the maximum value for a %d-bit depth format.",
-                max_val, bpc
-            );
-            return -EINVAL;
-        }
-    }
-    return 0;
-}
-
-static int validate_image(const VmafPicture *pic) {
-    if (pic->bpc <= 8) {
-        return validate_image_lbd(pic);
-    } else {
-        return validate_image_hbd(pic);
-    }
-}
-
-static int cambi_preprocessing(const VmafPicture *image, VmafPicture *preprocessed, int width, int height, int enc_bitdepth) {
-    if (validate_image(image)) {
-        return -EINVAL;
-    }
-    if (image->bpc >= 10) {
-        decimate_generic_uint16_and_convert_to_10b(image, preprocessed, width, height);
-    }
-    else {
-        if (image->bpc <= 8) {
-            decimate_generic_uint8_and_convert_to_10b(image, preprocessed, width, height);
-        }
-        else {
-            decimate_generic_9b_and_convert_to_10b(image, preprocessed, width, height);
-        }
-    }
-    if (enc_bitdepth < 10) {
-        anti_dithering_filter(preprocessed, width, height);
-    }
-
-    return 0;
-}
-
-/* Banding detection functions */
-void decimate(VmafPicture *image, unsigned width, unsigned height) {
-    uint16_t *data = image->data[0];
-    ptrdiff_t stride = image->stride[0] >> 1;
-    for (unsigned i = 0; i < height; i++) {
-        for (unsigned j = 0; j < width; j++) {
-            data[i * stride + j] = data[(i << 1) * stride + (j << 1)];
-        }
-    }
-}
-
-static inline uint16_t min3(uint16_t a, uint16_t b, uint16_t c) {
-    if (a <= b && a <= c) return a;
-    if (b <= c) return b;
-    return c;
-}
-
-static inline uint16_t mode3(uint16_t a, uint16_t b, uint16_t c) {
-    if (a == b || a == c) return a;
-    if (b == c) return b;
-    return min3(a, b, c);
-}
-
-void filter_mode(const VmafPicture *image, int width, int height, uint16_t *buffer) {
-    uint16_t *data = image->data[0];
-    ptrdiff_t stride = image->stride[0] >> 1;
-    int curr_line = 0;
-    for (int i = 0; i < height; i++) {
-        buffer[curr_line * width + 0] = data[i * stride + 0];
-        for (int j = 1; j < width - 1; j++) {
-            buffer[curr_line * width + j] = mode3(data[i * stride + j - 1], data[i * stride + j], data[i * stride + j + 1]);
-        }
-        buffer[curr_line * width + width - 1] = data[i * stride + width - 1];
-
-        if (i > 1) {
-            for (int j = 0; j < width; j++) {
-                data[(i - 1) * stride + j] = mode3(buffer[0 * width + j], buffer[1 * width + j], buffer[2 * width + j]);
-            }
-        }
-        curr_line = (curr_line + 1 == 3 ? 0 : curr_line + 1);
-    }
+    for (int i = left; i < right; i++) arr[i]--;
 }
 
 static FORCE_INLINE uint16_t ceil_log2(uint32_t num) {
-    if (num==0)
-        return 0;
+    if (!num) return 0;
 
     uint32_t tmp = num - 1;
     uint16_t shift = 0;
-    while (tmp>0) {
+    while (tmp > 0) {
         tmp >>= 1;
         shift += 1;
     }
+
     return shift;
 }
 
@@ -949,259 +470,321 @@ static FORCE_INLINE uint16_t get_mask_index(unsigned input_width, unsigned input
     return (filter_size * filter_size + 3 * (ceil_log2(shifted_wh) - 11) - 1)>>1;
 }
 
-/*
-* This function calculates the horizontal and vertical derivatives of the image using 2x1 and 1x2 kernels.
-* We say a pixel has zero_derivative=1 if it's equal to its right and bottom neighbours, and =0 otherwise (edges also count as "equal").
-* This function then computes the sum of zero_derivative on the filter_size x filter_size square around each pixel
-* and stores 1 into the corresponding mask index iff this number is larger than mask_index.
-* To calculate the square sums, it uses a dynamic programming algorithm based on inclusion-exclusion.
-* To save memory, it uses a DP matrix of only the necessary size, rather than the full matrix, and indexes its rows cyclically.
-*/
-/*
- * Computes one DP row using a 1D row prefix sum + element-wise add of the previous DP row.
- * Equivalent to the SAT recurrence:
- *   dp[r][c] = a[r][c] + dp[r-1][c] + dp[r][c-1] - dp[r-1][c-1]
- * but rewritten as:
- *   R[c] = a[r][c] + R[c-1]                  (1D prefix sum of derivative)
- *   dp[r][c] = dp[r-1][c] + R[c]             (element-wise add, no inter-column dep)
- */
-void compute_dp_row(uint32_t *dp_curr, const uint32_t *dp_prev,
-                    const uint16_t *deriv, int width, int pad_size,
-                    bool deriv_valid) {
-    uint32_t prefix = 0;
-    int dp_offset = pad_size + 1;
-    int actual_width = deriv_valid ? width : 0;
-    int j;
-    for (j = 0; j < actual_width; j++) {
-        prefix += deriv[j];
-        dp_curr[dp_offset + j] = dp_prev[dp_offset + j] + prefix;
+#ifdef _WIN32
+    #define PATH_SEPARATOR '\\'
+#else
+    #define PATH_SEPARATOR '/'
+#endif
+
+static int init_heatmaps(CambiState *s) {
+    if (!s->heatmaps_path) return 0;
+
+    if (mkdirp(s->heatmaps_path, 0770)) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "cambi: could not create heatmaps_path: %s\n", s->heatmaps_path);
+        return -EINVAL;
     }
-    int n = width + pad_size;
-    for (; j < n; j++) {
-        dp_curr[dp_offset + j] = dp_prev[dp_offset + j] + prefix;
+
+    s->heatmap_row = aligned_malloc(ALIGN_CEIL(s->enc_width * sizeof(uint16_t)), 32);
+    if (!s->heatmap_row) return -ENOMEM;
+
+    char path[1024] = { 0 };
+    int scaled_w = s->enc_width;
+    int scaled_h = s->enc_height;
+    for (int scale = 0; scale < NUM_SCALES; scale++) {
+        snprintf(path, sizeof(path), "%s%ccambi_heatmap_scale_%d_%dx%d_16b.gray",
+                 s->heatmaps_path, PATH_SEPARATOR, scale, scaled_w, scaled_h);
+        s->heatmaps_files[scale] = fopen(path, "w");
+        if (!s->heatmaps_files[scale]) {
+            vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                     "cambi: could not open heatmaps_path: %s\n", path);
+            return -EINVAL;
+        }
+        scaled_w = (scaled_w + 1) >> 1;
+        scaled_h = (scaled_h + 1) >> 1;
     }
+
+    return 0;
 }
 
-/*
- * For each output column j in [0, width), computes
- *   result = dp_bottom[j + delta] - dp_bottom[j] - dp_top[j + delta] + dp_top[j]
- *   mask_row[j] = (result > mask_index)
- * where delta = 2*pad_size + 1.
- */
-void compute_mask_row(uint16_t *mask_row,
-                      const uint32_t *dp_bottom, const uint32_t *dp_top,
-                      int width, int pad_size, uint32_t mask_index) {
-    const int delta = 2 * pad_size + 1;
-    for (int j = 0; j < width; j++) {
-        uint32_t result = dp_bottom[j + delta] + dp_top[j] - dp_bottom[j] - dp_top[j + delta];
-        mask_row[j] = (uint16_t)(result > mask_index);
+static int init_picture_params(CambiState *s, unsigned bpc, unsigned w, unsigned h) {
+    if (s->enc_bitdepth == 0) s->enc_bitdepth = bpc;
+
+    if (s->enc_width == 0 || s->enc_height == 0) {
+        s->enc_width = w;
+        s->enc_height = h;
     }
+
+    if (s->src_width == 0 || s->src_height == 0) {
+        s->src_width = w;
+        s->src_height = h;
+    }
+
+    if (s->enc_height > h || s->enc_width > w) {
+        s->enc_width = w;
+        s->enc_height = h;
+    }
+
+    if (s->enc_width < CAMBI_MIN_WIDTH_HEIGHT && s->enc_height < CAMBI_MIN_WIDTH_HEIGHT) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "cambi: the encoded size %dx%d is too small, "
+                 "the width or the height must be at least %d\n",
+                 s->enc_width, s->enc_height, CAMBI_MIN_WIDTH_HEIGHT);
+        return -EINVAL;
+    }
+
+    if (s->src_width < CAMBI_MIN_WIDTH_HEIGHT && s->src_height < CAMBI_MIN_WIDTH_HEIGHT) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "cambi: the source size %dx%d is too small, "
+                 "the width or the height must be at least %d\n",
+                 s->src_width, s->src_height, CAMBI_MIN_WIDTH_HEIGHT);
+        return -EINVAL;
+    }
+
+    if ((s->src_width > s->enc_width && s->src_height < s->enc_height) ||
+        (s->src_width < s->enc_width && s->src_height > s->enc_height)) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "cambi: the source size %dx%d and the encoded size %dx%d "
+                 "must not be larger in one dimension and smaller in the other\n",
+                 s->src_width, s->src_height, s->enc_width, s->enc_height);
+        return -EINVAL;
+    }
+
+    return 0;
 }
 
-static void get_spatial_mask_for_index(const VmafPicture *image, VmafPicture *mask,
-                                       uint32_t *dp, uint16_t *derivative_buffer, uint16_t mask_index,
-                                       uint16_t filter_size, int width, int height, VmafDerivativeCalculator derivative_callback,
-                                       VmafComputeDpRow compute_dp_row_callback,
-                                       VmafComputeMaskRow compute_mask_row_callback) {
-    uint16_t pad_size = filter_size >> 1;
-    uint16_t *image_data = image->data[0];
-    uint16_t *mask_data = mask->data[0];
-    ptrdiff_t stride = image->stride[0] >> 1;
+static int init_scales(CambiState *s, int alloc_w, int alloc_h) {
+    int err = 0;
 
-    int dp_width = width + 2 * pad_size + 1;
-    int dp_height = 2 * pad_size + 2;
-    memset(dp, 0, dp_width * dp_height * sizeof(uint32_t));
+    int threshold;
+    switch (s->high_res_speedup) {
+        case 1080: threshold = CAMBI_HIGH_RES_SPEEDUP_THRESHOLD_1080p; break;
+        case 1440: threshold = CAMBI_HIGH_RES_SPEEDUP_THRESHOLD_1440p; break;
+        case 2160: threshold = CAMBI_HIGH_RES_SPEEDUP_THRESHOLD_2160p; break;
+        default:   threshold = INT_MAX;
+    }
+    const int enc_pix = s->enc_width * s->enc_height;
+    if (enc_pix < threshold) s->high_res_speedup = 0;
 
-    // Initial computation: fill dp except for the last row
-    for (int i = 0; i < pad_size; i++) {
-        bool deriv_valid = (i < height);
-        if (deriv_valid) {
-            derivative_callback(image_data, derivative_buffer, width, height, i, stride);
-        }
-        int curr_row = i + pad_size + 1;
-        compute_dp_row_callback(&dp[curr_row * dp_width], &dp[(curr_row - 1) * dp_width],
-                       derivative_buffer, width, pad_size, deriv_valid);
+    s->src_window_size = s->window_size;
+    adjust_window_size(&s->window_size, s->enc_width, s->enc_height,
+                       s->high_res_speedup);
+    adjust_window_size(&s->src_window_size, s->src_width, s->src_height,
+                       s->high_res_speedup);
+    int max_window = MAX(s->window_size, s->src_window_size);
+    if (max_window * max_window >= CAMBI_RECIPROCAL_LUT_SIZE) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "cambi: window_size %d too large for reciprocal LUT\n", max_window);
+        return -EINVAL;
     }
 
-    // Start from the last row in the dp matrix
-    int prev_row = dp_height - 2;
-    int curr_row = dp_height - 1;
-    int curr_compute = pad_size + 1;
-    int bottom = (curr_compute + pad_size) % dp_height;
-    int top = (curr_compute + dp_height - pad_size - 1) % dp_height;
-    for (int i = pad_size; i < height + pad_size; i++) {
-        bool deriv_valid = (i < height);
-        if (deriv_valid) {
-            derivative_callback(image_data, derivative_buffer, width, height, i, stride);
-        }
-        compute_dp_row_callback(&dp[curr_row * dp_width], &dp[prev_row * dp_width],
-                       derivative_buffer, width, pad_size, deriv_valid);
-        prev_row = curr_row;
-        curr_row = (curr_row + 1 == dp_height ? 0 : curr_row + 1);
-
-        // Then use the values to compute the square sum for the curr_compute row.
-        compute_mask_row_callback(&mask_data[(i - pad_size) * stride],
-                          &dp[bottom * dp_width], &dp[top * dp_width],
-                          width, pad_size, mask_index);
-        curr_compute = (curr_compute + 1 == dp_height ? 0 : curr_compute + 1);
-        bottom = (bottom + 1 == dp_height ? 0 : bottom + 1);
-        top = (top + 1 == dp_height ? 0 : top + 1);
+    for (unsigned i = 0; i < PICS_BUFFER_SIZE; i++) {
+        const unsigned w_i = (alloc_w + 1) >> 1;
+        const unsigned h_i = (alloc_h + 1) >> 1;
+        err |= vmaf_picture_alloc(&s->pics[i], VMAF_PIX_FMT_YUV400P, 10, w_i, h_i);
     }
+    if (err) return err;
+
+    if (!s->high_res_speedup) {
+        unsigned ring_rows = 1;
+        while (ring_rows < (unsigned)max_window + 8) ring_rows <<= 1;
+        err = vmaf_picture_alloc(&s->mask_ring, VMAF_PIX_FMT_YUV400P, 10, alloc_w, ring_rows);
+        if (err) return err;
+        err = vmaf_picture_alloc(&s->image_ring, VMAF_PIX_FMT_YUV400P, 10, alloc_w, ring_rows);
+        if (err) return err;
+    } else {
+        err = vmaf_picture_alloc(&s->mask_ring, VMAF_PIX_FMT_YUV400P, 10, alloc_w, 1);
+        if (err) return err;
+    }
+
+    const size_t clist_capacity = s->high_res_speedup ?
+        (size_t)((alloc_w + 1) >> 1) * ((alloc_h + 1) >> 1) : (size_t)alloc_w * alloc_h;
+    s->clist.idx = aligned_malloc(ALIGN_CEIL((clist_capacity + 8) * sizeof(uint32_t)), 32);
+    s->clist.val = aligned_malloc(ALIGN_CEIL((clist_capacity + 8) * sizeof(float)), 32);
+    if (!s->clist.idx || !s->clist.val) return -ENOMEM;
+
+    return 0;
 }
 
-static void get_spatial_mask(const VmafPicture *image, VmafPicture *mask,
-                             uint32_t *dp, uint16_t *derivative_buffer, unsigned width, unsigned height,
-                             VmafDerivativeCalculator derivative_callback,
-                             VmafComputeDpRow compute_dp_row_callback,
-                             VmafComputeMaskRow compute_mask_row_callback) {
-    uint16_t mask_index = get_mask_index(width, height, MASK_FILTER_SIZE);
-    get_spatial_mask_for_index(image, mask, dp, derivative_buffer, mask_index, MASK_FILTER_SIZE, width, height, derivative_callback, compute_dp_row_callback, compute_mask_row_callback);
+static int close_cambi(VmafFeatureExtractor *fex) {
+    CambiState *s = fex->priv;
+
+    int err = 0;
+    for (unsigned i = 0; i < PICS_BUFFER_SIZE; i++)
+        err |= vmaf_picture_unref(&s->pics[i]);
+    err |= vmaf_picture_unref(&s->mask_ring);
+    if (!s->high_res_speedup)
+        err |= vmaf_picture_unref(&s->image_ring);
+    aligned_free(s->source_buffer);
+    if (s->use_resampled)
+        err |= vmaf_picture_unref(&s->resampled);
+
+    aligned_free(s->buffers.tvi_for_diff);
+    aligned_free(s->clist.idx);
+    aligned_free(s->clist.val);
+    aligned_free(s->buffers.c_values_histograms);
+    aligned_free(s->buffers.mask_dp);
+    aligned_free(s->buffers.filter_mode_buffer);
+    aligned_free(s->buffers.diffs_to_consider);
+    aligned_free(s->buffers.diff_weights);
+    aligned_free(s->buffers.all_diffs);
+
+    aligned_free(s->heatmap_row);
+    if (s->heatmaps_path) {
+        for (int scale = 0; scale < NUM_SCALES; scale++) {
+            if (s->heatmaps_files[scale]) fclose(s->heatmaps_files[scale]);
+        }
+    }
+
+    if (s->feature_name_dict)
+        vmaf_dictionary_free(&s->feature_name_dict);
+
+    return err;
 }
 
-static float c_value_pixel(const uint16_t *histograms, uint16_t value, const int *diff_weights,
-                           const int *diffs, uint16_t num_diffs, const uint16_t *tvi_thresholds, uint16_t vlt_luma,
-                           uint16_t v_band_offset_val, uint16_t v_band_size,
-                           int histogram_col, int histogram_width) {
-    int compact_v_signed = (int)value - (int)v_band_offset_val;
-    if ((unsigned)compact_v_signed >= v_band_size) return 0.0f;
-    uint16_t compact_v = (uint16_t)compact_v_signed;
-    uint16_t p_0 = histograms[compact_v * histogram_width + histogram_col];
-    float val, c_value = 0.0;
-    for (uint16_t d = 0; d < num_diffs; d++) {
-        if ((value <= tvi_thresholds[d]) && ((value + diffs[num_diffs + d + 1]) > vlt_luma)) {
-            int idx1 = compact_v_signed + diffs[num_diffs + d + 1];
-            int idx2 = compact_v_signed + diffs[num_diffs - d - 1];
-            uint16_t p_1 = histograms[idx1 * histogram_width + histogram_col];
-            uint16_t p_2 = (idx2 >= 0) ? histograms[idx2 * histogram_width + histogram_col] : 0;
-            if (p_1 > p_2) {
-                val = (float)(diff_weights[d] * p_0 * p_1) * reciprocal_lut[p_1 + p_0];
-            }
-            else {
-                val = (float)(diff_weights[d] * p_0 * p_2) * reciprocal_lut[p_2 + p_0];
-            }
-
-            if (val > c_value) {
-                c_value = val;
-            }
-        }
-    }
-
-    return c_value;
+static void init_c_value_params(const CambiState *s, CambiCValueParams *prm, uint16_t window_size) {
+    *prm = (CambiCValueParams) {
+        .window_size = window_size,
+        .num_diffs = 1 << s->max_log_contrast,
+        .vlt_luma = s->vlt_luma,
+        .v_band_base = s->buffers.v_band_base,
+        .v_band_size = s->buffers.v_band_size,
+        .tvi_for_diff = s->buffers.tvi_for_diff,
+        .diff_weights = s->buffers.diff_weights,
+        .all_diffs = s->buffers.all_diffs,
+        .histograms = s->buffers.c_values_histograms,
+        .filter_mode_buffer = s->buffers.filter_mode_buffer,
+    };
 }
 
-// A pixel with raw value v contributes to a histogram cell that is queried by
-// some output pixel only if some d-iteration in c_value_pixel can fire for an
-// output value v_out related to v. Tracing the gating condition (v_out <=
-// tvi_thresholds[d]) && (v_out + (d+1) > vlt_luma) over all d and all three
-// query roles (p_0, p_1, p_2) shows v needs to satisfy
-//     vlt_luma - 3*num_diffs < v <= tvi_for_diff[num_diffs - 1]
-// (where tvi_for_diff is already in adjusted = raw + num_diffs space).
-// Pixels outside this band can be skipped: the cells they would update are
-// only ever read by output pixels whose c_value would be 0 regardless. The
-// skip is therefore bit-identical.
-//
-// The two-sided bounds check is collapsed to a single unsigned compare:
-//     ((uint16_t)(v - v_band_base) >= v_band_size)
-// where v_band_base = max(0, vlt_luma - 3*num_diffs + 1) and v_band_size is
-// the count of values in the useful band. Compiler emits ~1 sub + 1 cmp per
-// pixel with no second branch, which costs less when the skip rarely fires.
-
-void calculate_c_values_row(float *c_values, const uint16_t *histograms, const uint16_t *image,
-                                    const uint16_t *mask, int row, int width, ptrdiff_t stride,
-                                    const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                                    const int *diff_weights, const int *all_diffs,
-                                    const float *reciprocal_lut) {
-    (void)reciprocal_lut;
-    int v_lo_signed = (int)vlt_luma - 3 * (int)num_diffs + 1;
-    uint16_t v_band_base = v_lo_signed > 0 ? (uint16_t)v_lo_signed : 0;
-    uint16_t v_band_size = tvi_for_diff[num_diffs - 1] + 1 - v_band_base;
-    uint16_t v_band_offset_val = v_band_base + num_diffs;
-    for (int col = 0; col < width; col++) {
-        if (mask[row * stride + col]) {
-            c_values[row * width + col] = c_value_pixel(
-                histograms, image[row * stride + col] + num_diffs, diff_weights, all_diffs, num_diffs, tvi_for_diff, vlt_luma,
-                v_band_offset_val, v_band_size, col, width
-            );
-        }
-    }
+static void init_mask_args(CambiState *s, CambiMaskArgs *args, unsigned width, unsigned height) {
+    *args = (CambiMaskArgs) {
+        .dp = s->buffers.mask_dp,
+        .mask_index = get_mask_index(width, height, MASK_FILTER_SIZE),
+        .source_dither = s->enc_bitdepth < 10,
+        .source_buffer = s->source_buffer,
+        .source_max = &s->source_max,
+    };
 }
 
-void calculate_c_values(VmafPicture *pic, const VmafPicture *mask_pic,
-                               float *c_values, uint16_t *histograms, uint16_t window_size,
-                               const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                               const int *diff_weights, const int *all_diffs, int width, int height) {
+static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
+                unsigned bpc, unsigned w, unsigned h) {
+    (void)pix_fmt;
 
-    uint16_t pad_size = window_size >> 1;
+    int err = 0;
+    CambiState *s = fex->priv;
 
-    int v_lo_signed = (int)vlt_luma - 3 * (int)num_diffs + 1;
-    uint16_t v_band_base = v_lo_signed > 0 ? (uint16_t)v_lo_signed : 0;
-    uint16_t v_band_size = tvi_for_diff[num_diffs - 1] + 1 - v_band_base;
+    s->feature_name_dict =
+        vmaf_feature_name_dict_from_provided_features(fex->provided_features, fex->options, s);
+    if (!s->feature_name_dict) return -ENOMEM;
 
-    uint16_t *image = pic->data[0];
-    uint16_t *mask = mask_pic->data[0];
-    ptrdiff_t stride = pic->stride[0] >> 1;
+    err = init_picture_params(s, bpc, w, h);
+    if (err) goto fail;
 
-    memset(c_values, 0.0, sizeof(float) * width * height);
-    memset(histograms, 0, width * v_band_size * sizeof(uint16_t));
+    s->calculate_c_values = calculate_c_values;
+    s->high_res_speedup_scale0 = high_res_speedup_scale0;
 
-    // First pass: first pad_size rows
-    for (int i = 0; i < pad_size; i++) {
-        for (int j = 0; j < pad_size; j++) {
-            update_histogram_add_edge_first_pass(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, increment_range);
-        }
-        for (int j = pad_size; j < width - pad_size - 1; j++) {
-            update_histogram_add_first_pass(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, increment_range);
-        }
-        for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++) {
-            update_histogram_add_edge_first_pass(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, increment_range);
-        }
+#if ARCH_X86
+    unsigned flags = vmaf_get_cpu_flags();
+    if (flags & VMAF_X86_CPU_FLAG_AVX2) {
+        s->calculate_c_values = calculate_c_values_avx2;
+        s->high_res_speedup_scale0 = high_res_speedup_scale0_avx2;
+    }
+#endif
+
+    s->use_resampled =
+        s->enc_width != w || s->enc_height != h ||
+        (s->full_ref && (s->src_width != w || s->src_height != h));
+
+    int alloc_w = s->full_ref ? MAX(s->src_width, s->enc_width) : s->enc_width;
+    int alloc_h = s->full_ref ? MAX(s->src_height, s->enc_height) : s->enc_height;
+
+    if (s->use_resampled) {
+        err = vmaf_picture_alloc(&s->resampled, VMAF_PIX_FMT_YUV400P,
+                                 bpc, alloc_w, alloc_h);
+        if (err) goto fail;
     }
 
-    // Iterate over all rows, unrolled into 3 loops to avoid conditions
-    for (int i = 0; i < pad_size + 1; i++) {
-        if (i + pad_size < height) {
-            for (int j = 0; j < pad_size; j++) {
-                update_histogram_add_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, increment_range);
-            }
-            for (int j = pad_size; j < width - pad_size - 1; j++) {
-                update_histogram_add(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, increment_range);
-            }
-            for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++) {
-                update_histogram_add_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, increment_range);
-            }
-        }
-        calculate_c_values_row(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
+    err = init_scales(s, alloc_w, alloc_h);
+    if (err) goto fail;
+
+    const int num_diffs = 1 << s->max_log_contrast;
+    init_contrast_arrays(num_diffs, &s->buffers.diffs_to_consider,
+                         &s->buffers.diff_weights, &s->buffers.all_diffs);
+
+    VmafLumaRange luma_range;
+    err = vmaf_luminance_init_luma_range(&luma_range, 10, VMAF_PIXEL_RANGE_LIMITED);
+    if (err) goto fail;
+
+    VmafEOTF eotf;
+    const char *effective_eotf =
+        !strcmp(s->cambi_eotf, DEFAULT_CAMBI_EOTF) ? s->eotf : s->cambi_eotf;
+    err = vmaf_luminance_init_eotf(&eotf, effective_eotf);
+    if (err) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "cambi: could not initialize the EOTF \"%s\"\n", effective_eotf);
+        goto fail;
     }
-    for (int i = pad_size + 1; i < height - pad_size; i++) {
-        for (int j = 0; j < pad_size; j++)
-            uh_slide_edge(histograms, image, mask, i, j, width, stride, pad_size, v_band_base, v_band_size, increment_range, decrement_range);
-        for (int j = pad_size; j < width - pad_size - 1; j++)
-            uh_slide(histograms, image, mask, i, j, width, stride, pad_size, v_band_base, v_band_size, increment_range, decrement_range);
-        for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++)
-            uh_slide_edge(histograms, image, mask, i, j, width, stride, pad_size, v_band_base, v_band_size, increment_range, decrement_range);
-        calculate_c_values_row(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
+
+    s->buffers.tvi_for_diff = aligned_malloc(ALIGN_CEIL(sizeof(uint16_t)) * num_diffs, 16);
+    if (!s->buffers.tvi_for_diff) { err = -ENOMEM; goto fail; }
+    for (int d = 0; d < num_diffs; d++) {
+        s->buffers.tvi_for_diff[d] = num_diffs +
+            get_tvi_for_diff(s->buffers.diffs_to_consider[d], s->tvi_threshold, 10,
+                             luma_range, eotf);
     }
-    for (int i = height - pad_size; i < height; i++) {
-        if (i - pad_size - 1 >= 0) {
-            for (int j = 0; j < pad_size; j++) {
-                update_histogram_subtract_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, decrement_range);
-            }
-            for (int j = pad_size; j < width - pad_size - 1; j++) {
-                update_histogram_subtract(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, decrement_range);
-            }
-            for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++) {
-                update_histogram_subtract_edge(histograms, image, mask, i, j, width, stride, pad_size, num_diffs, v_band_base, v_band_size, decrement_range);
-            }
-        }
-        calculate_c_values_row(c_values, histograms, image, mask, i, width, stride, num_diffs, tvi_for_diff, vlt_luma, diff_weights, all_diffs, reciprocal_lut);
-    }
+
+    s->vlt_luma = get_vlt_luma(s->cambi_vis_lum_threshold, luma_range, eotf);
+    s->pooling_topk = s->topk != DEFAULT_CAMBI_TOPK_POOLING ? s->topk : s->cambi_topk;
+
+    const size_t source_row_samples = (size_t)((alloc_w + 31) & ~31);
+    s->source_buffer = aligned_malloc(
+        ALIGN_CEIL(CAMBI_SOURCE_BUFFER_ROWS * source_row_samples * sizeof(uint16_t)), 32);
+    if (!s->source_buffer) { err = -ENOMEM; goto fail; }
+
+    const int v_lo_signed = (int)s->vlt_luma - 3 * (int)num_diffs + 1;
+    s->buffers.v_band_base = v_lo_signed > 0 ? (uint16_t)v_lo_signed : 0;
+    s->buffers.v_band_size = s->buffers.tvi_for_diff[num_diffs - 1] + 1 - s->buffers.v_band_base;
+    s->buffers.c_values_histograms = aligned_malloc(
+        ALIGN_CEIL(alloc_w * (s->buffers.v_band_size + 1) * sizeof(uint16_t)), 32);
+    if (!s->buffers.c_values_histograms) { err = -ENOMEM; goto fail; }
+
+    const size_t dp_size =
+        (size_t)(alloc_w + MASK_FILTER_SIZE) * (MASK_FILTER_SIZE + 1) * sizeof(uint32_t);
+    s->buffers.mask_dp = aligned_malloc(ALIGN_CEIL(dp_size), 32);
+    if (!s->buffers.mask_dp) { err = -ENOMEM; goto fail; }
+    s->buffers.filter_mode_buffer = aligned_malloc(ALIGN_CEIL(3 * alloc_w * sizeof(uint16_t)), 32);
+    if (!s->buffers.filter_mode_buffer) { err = -ENOMEM; goto fail; }
+
+    err = init_heatmaps(s);
+    if (err) goto fail;
+
+    init_c_value_params(s, &s->prm[0], s->window_size);
+    init_mask_args(s, &s->mask_args[0], s->enc_width, s->enc_height);
+
+    init_c_value_params(s, &s->prm[1], s->src_window_size);
+    init_mask_args(s, &s->mask_args[1], s->src_width, s->src_height);
+
+    return 0;
+
+fail:
+    close_cambi(fex);
+    return err;
+}
+
+static bool valid_input(int bpc, uint16_t max_seen) {
+    if (bpc >= 16 || max_seen <= (1u << bpc) - 1) return true;
+    vmaf_log(VMAF_LOG_LEVEL_ERROR,
+             "Invalid input. The input contains values greater than %d, "
+             "which exceeds the maximum value for a %d-bit depth format.",
+             (1 << bpc) - 1, bpc);
+    return false;
 }
 
 static double average_topk_elements(const float *arr, int topk_elements) {
     double sum = 0;
     for (int i = 0; i < topk_elements; i++)
         sum += arr[i];
-
     return (double)sum / topk_elements;
 }
 
@@ -1214,32 +797,17 @@ static void quick_select(float *arr, int n, int k) {
         int i = left;
         int j = right;
         do {
-            while (arr[i] > pivot) {
-                i++;
-            }
-            while (arr[j] < pivot) {
-                j--;
-            }
+            while (arr[i] > pivot) i++;
+            while (arr[j] < pivot) j--;
             if (i <= j) {
                 SWAP_FLOATS(arr[i], arr[j]);
                 i++;
                 j--;
             }
         } while (i <= j);
-        if (j < k) {
-            left = i;
-        }
-        if (k < i) {
-            right = j;
-        }
+        if (j < k) left = i;
+        if (k < i) right = j;
     }
-}
-
-static double spatial_pooling(float *c_values, double topk, unsigned width, unsigned height) {
-    int num_elements = height * width;
-    int topk_num_elements = clip(topk * num_elements, 1, num_elements);
-    quick_select(c_values, num_elements, topk_num_elements);
-    return average_topk_elements(c_values, topk_num_elements);
 }
 
 static FORCE_INLINE uint16_t get_pixels_in_window(uint16_t window_length) {
@@ -1247,7 +815,6 @@ static FORCE_INLINE uint16_t get_pixels_in_window(uint16_t window_length) {
     return odd_length * odd_length;
 }
 
-// Inner product weighting scores for each scale
 static FORCE_INLINE double weight_scores_per_scale(double *scores_per_scale, uint16_t normalization) {
     double score = 0.0;
     for (unsigned scale = 0; scale < NUM_SCALES; scale++)
@@ -1256,8 +823,8 @@ static FORCE_INLINE double weight_scores_per_scale(double *scores_per_scale, uin
     return score / normalization;
 }
 
-static int dump_c_values(FILE *heatmaps_files[], const float *c_values, int width, int height, int scale,
-                         int window_size, const uint16_t num_diffs, const int *diff_weights, int frame) {
+static void dump_c_values(FILE *heatmaps_files[], uint16_t *to_write, const CambiCList *list, int width, int height, int scale,
+                          int window_size, const uint16_t num_diffs, const int *diff_weights, int index) {
     int max_diff_weight = diff_weights[0];
     for (int i = 0; i < num_diffs; i++) {
         if (diff_weights[i] > max_diff_weight) {
@@ -1268,140 +835,417 @@ static int dump_c_values(FILE *heatmaps_files[], const float *c_values, int widt
     int max_16bit_value = (1 << 16) - 1;
     double scaling_value = (double)max_16bit_value / max_c_value;
     FILE *file = heatmaps_files[scale];
-    uint16_t *to_write = malloc(width * sizeof(uint16_t));
-    if (!to_write) return -ENOMEM;
+    uint32_t k = 0;
     for (int i = 0; i < height; i++) {
-        for (int j = 0; j < width; j++) {
-            to_write[j] = (uint16_t)(scaling_value * c_values[i * width + j]);
-        }
-        ptrdiff_t offset = (frame * height + i) * width * sizeof(uint16_t);
+        memset(to_write, 0, width * sizeof(uint16_t));
+        for (; k < list->count && list->idx[k] < (uint32_t)(i + 1) * (uint32_t)width; k++)
+            to_write[list->idx[k] - (uint32_t)i * (uint32_t)width] = (uint16_t)(scaling_value * list->val[k]);
+        ptrdiff_t offset = (index * height + i) * width * sizeof(uint16_t);
         fseek(file, offset, SEEK_SET);
         fwrite((void*)to_write, sizeof(uint16_t), width, file);
     }
-    free(to_write);
-    return 0;
 }
 
-/* Top-k pooling fast path for mostly-zero c-values (little or no banding).
- *
- * If every c-value is non-negative and at most k of them are non-zero, the k largest
- * values are all the non-zero values plus zeros, so their sum is the sum of the whole
- * array and no selection is needed. Returns false without touching *result when that
- * does not hold (any negative or NaN value, or more than k non-zero values); the caller
- * then falls back to spatial_pooling(). Eight independent accumulators let the loop
- * vectorize; the summation order differs from quick_select's partition order, which can
- * change the last bits of the double. */
-static bool spatial_pooling_sparse(const float *c_values, double topk, unsigned width,
-                                   unsigned height, double *result) {
-    int num_elements = height * width;
-    int topk_num_elements = clip(topk * num_elements, 1, num_elements);
+double spatial_pooling_list(CambiCList *list, double topk, unsigned width, unsigned height) {
+    const int num_elements = height * width;
+    const int k = clip(topk * num_elements, 1, num_elements);
+    const uint32_t main_end = (uint32_t)num_elements & ~7u;
 
-    double acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    unsigned nz[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    unsigned bad = 0;
-    int i = 0;
-    for (; i + 8 <= num_elements; i += 8) {
-        for (int l = 0; l < 8; l++) {
-            float v = c_values[i + l];
-            acc[l] += v;
-            nz[l] += (v != 0.0f);
-            bad |= !(v >= 0.0f);
+    if (list->count <= (unsigned)k) {
+        double acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        for (uint32_t i = 0; i < list->count; i++) {
+            const uint32_t p = list->idx[i];
+            acc[p < main_end ? (p & 7) : 0] += list->val[i];
+        }
+        const double sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+        return sum / k;
+    }
+
+    quick_select(list->val, (int)list->count, k);
+    return average_topk_elements(list->val, k);
+}
+
+static void source_convert_row(SourceState *ss, int row, uint16_t *dst) {
+    const int width = ss->width;
+    uint16_t max_val_seen = ss->max_val_seen;
+    if (ss->bpc <= 8) {
+        const uint8_t *src = ss->data + (ptrdiff_t)row * ss->stride;
+        const int shift = 10 - ss->bpc;
+        for (int j = 0; j < width; j++) {
+            const uint16_t v = src[j];
+            max_val_seen = MAX(max_val_seen, v);
+            dst[j] = (uint16_t)(MIN(v, ss->max_val) << shift);
+        }
+    } else {
+        const uint16_t *src = (const uint16_t *)(ss->data + (ptrdiff_t)row * ss->stride);
+        if (ss->bpc <= 10) {
+            const int shift = 10 - ss->bpc;
+            for (int j = 0; j < width; j++) {
+                const uint16_t v = src[j];
+                max_val_seen = MAX(max_val_seen, v);
+                dst[j] = (uint16_t)(MIN(v, ss->max_val) << shift);
+            }
+        } else {
+            const int shift = ss->bpc - 10;
+            for (int j = 0; j < width; j++) {
+                const uint16_t v = src[j];
+                max_val_seen = MAX(max_val_seen, v);
+                dst[j] = (uint16_t)((MIN(v, ss->max_val) + (1 << (shift - 1))) >> shift);
+            }
         }
     }
-    for (; i < num_elements; i++) {
-        float v = c_values[i];
-        acc[0] += v;
-        nz[0] += (v != 0.0f);
-        bad |= !(v >= 0.0f);
-    }
-
-    unsigned nonzero = nz[0] + nz[1] + nz[2] + nz[3] + nz[4] + nz[5] + nz[6] + nz[7];
-    if (bad || nonzero > (unsigned)topk_num_elements) return false;
-
-    double sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
-    *result = sum / topk_num_elements;
-    return true;
+    ss->max_val_seen = max_val_seen;
 }
 
-static int cambi_score(VmafPicture *pics, uint16_t window_size, double topk,
-                       const uint16_t num_diffs, const uint16_t *tvi_for_diff, uint16_t vlt_luma,
-                       CambiBuffers buffers,
-                       VmafDerivativeCalculator derivative_callback,
-                       VmafCalcCValues calc_c_values_callback,
-                       VmafFilterMode filter_mode_callback,
-                       VmafDecimate decimate_callback,
-                       VmafComputeDpRow compute_dp_row_callback,
-                       VmafComputeMaskRow compute_mask_row_callback,
-                       double *score, bool write_heatmaps, FILE *heatmaps_files[],
-                       int width, int height, int frame, bool cambi_high_res_speedup) {
+static void source_run(SourceState *ss, int upto) {
+    if (upto > ss->height - 1) upto = ss->height - 1;
+    const int width = ss->width;
+    for (int r = ss->next_row; r <= upto; r++) {
+        uint16_t *out = ss->ring + (size_t)(r & (CAMBI_SOURCE_RING_ROWS - 1)) * ss->ring_stride;
+        if (!ss->dither) {
+            source_convert_row(ss, r, out);
+            continue;
+        }
+        const uint16_t *a = ss->raw[0], *b = ss->raw[1];
+        source_convert_row(ss, r, ss->raw[0]);
+        if (r < ss->height - 1) {
+            source_convert_row(ss, r + 1, ss->raw[1]);
+            for (int j = 0; j < width - 1; j++)
+                out[j] = (uint16_t)((a[j] + a[j + 1] + b[j] + b[j + 1]) >> 2);
+            out[width - 1] = (uint16_t)((a[width - 1] + b[width - 1]) >> 1);
+        } else {
+            for (int j = 0; j < width - 1; j++)
+                out[j] = (uint16_t)((a[j] + a[j + 1]) >> 1);
+            out[width - 1] = a[width - 1];
+        }
+    }
+    if (upto + 1 > ss->next_row) ss->next_row = upto + 1;
+}
+
+static void filter_mode_run(FilterModeState *st, int upto) {
+    if (upto > st->height - 1) upto = st->height - 1;
+    const unsigned srm = st->src_row_mask, drm = st->row_mask;
+    const bool copy_borders = st->src != st->data;
+    const int width = st->width;
+
+    for (int i = st->next_i; i <= upto; i++) {
+        const uint16_t *srow = &st->src[(ptrdiff_t)((unsigned)i & srm) * st->src_stride];
+        if (copy_borders && (i == 0 || i == st->height - 1))
+            memcpy(&st->data[(ptrdiff_t)((unsigned)i & drm) * st->stride], srow, width * sizeof(uint16_t));
+        st->buffer[st->curr_line * width + 0] = srow[0];
+        for (int j = 1; j < width - 1; j++)
+            st->buffer[st->curr_line * width + j] = mode3(srow[j - 1], srow[j], srow[j + 1]);
+        st->buffer[st->curr_line * width + width - 1] = srow[width - 1];
+
+        if (i > 1) {
+            uint16_t *drow =
+                &st->data[(ptrdiff_t)((unsigned)(i - 1) & drm) * st->stride];
+            for (int j = 0; j < width; j++) {
+                drow[j] =
+                    mode3(st->buffer[0 * width + j], st->buffer[1 * width + j],
+                          st->buffer[2 * width + j]);
+            }
+        }
+        st->curr_line = (st->curr_line + 1 == 3 ? 0 : st->curr_line + 1);
+    }
+
+    if (upto + 1 > st->next_i) st->next_i = upto + 1;
+}
+
+static void spatial_mask_row(SpatialMaskState *st, int i, bool output) {
+    const int width = st->width, pad = st->pad;
+    uint8_t *dbuf = st->dbuf;
+    uint8_t *hrow = st->ring + (size_t)(i % MASK_FILTER_SIZE) * width;
+    uint8_t *vsum = st->vsum;
+    uint16_t *mrow = output ?
+        &st->mask[(ptrdiff_t)(((unsigned)(i - pad)) & st->mask_row_mask) * st->mask_stride] : NULL;
+
+    if (i < st->height) {
+        const uint16_t *cur = &st->image[(ptrdiff_t)((unsigned)i & st->image_row_mask) * st->stride];
+        const uint16_t *nxt = &st->image[(ptrdiff_t)((unsigned)(i + 1) & st->image_row_mask) * st->stride];
+        const bool last_row = i == st->height - 1;
+        for (int j = 0; j < width; j++) {
+            const bool horiz = j == width - 1 || cur[j] == cur[j + 1];
+            const bool vert = last_row || cur[j] == nxt[j];
+            dbuf[pad + j] = (uint8_t)(horiz && vert);
+        }
+    } else {
+        memset(&dbuf[pad], 0, width);
+    }
+
+    for (int j = 0; j < width; j++) {
+        unsigned h = 0;
+        for (int k = 0; k < MASK_FILTER_SIZE; k++) h += dbuf[j + k];
+        const uint8_t old = hrow[j];
+        hrow[j] = (uint8_t)h;
+        const uint8_t v = (uint8_t)(vsum[j] + h - old);
+        vsum[j] = v;
+        if (output) mrow[j] = (uint16_t)(v > st->mask_index);
+    }
+}
+
+static inline void decimate_row(const uint16_t *src, uint16_t *dst, unsigned width) {
+    for (unsigned j = 0; j < width; j++) dst[j] = src[2 * j];
+}
+
+static void calculate_c_values_row(const CambiWindow *w, const CambiCValueParams *prm, int row, CambiCList *list) {
+    const uint16_t *image_row = &w->image[((unsigned)row & w->image_row_mask) * w->stride];
+    const uint16_t *mask_row = &w->mask[((unsigned)row & w->mask_row_mask) * w->stride];
+
+    for (int col = 0; col < w->width; col++) {
+        if (col + 4 <= w->width && !(col & 3)) {
+            uint64_t m4;
+            memcpy(&m4, &mask_row[col], sizeof(m4));
+            if (!m4) { col += 3; continue; }
+        }
+        const float res = calculate_c_value_pixel(w, prm, image_row, mask_row, col);
+        if (res != 0.0f) {
+            list->idx[list->count] = (uint32_t)row * (uint32_t)w->width + (uint32_t)col;
+            list->val[list->count] = res;
+            list->count++;
+        }
+    }
+}
+
+void calculate_c_values(VmafPicture *pic, const VmafPicture *mask_pic,
+                        const CambiCValueParams *prm, int width, int height,
+                        const CambiMaskArgs *mask_args, CambiKernelOut *out) {
+    SourceState ss;
+    if (mask_args) {
+        source_init(&ss, mask_args->source, mask_args->source_dither,
+                    mask_args->source_buffer, width, height);
+    }
+
+    FilterModeState fm;
+    filter_mode_init(&fm, pic, mask_args ? &ss : NULL, width,
+                     height, prm->filter_mode_buffer);
+
+    SpatialMaskState ms_state;
+    SpatialMaskState *ms = mask_args ? &ms_state : NULL;
+    if (ms) spatial_mask_init(ms, mask_pic, mask_args, &ss, width, height);
+
+    const int mask_ahead = MASK_FILTER_SIZE >> 1;
+    int dec_next = 0;
+
+    const CambiWindow w = {
+        .histograms = prm->histograms,
+        .image = pic->data[0],
+        .mask = mask_pic->data[0],
+        .stride = pic->stride[0] >> 1,
+        .image_row_mask = ring_mask(pic),
+        .mask_row_mask = ring_mask(mask_pic),
+        .width = width,
+        .pad_size = prm->window_size >> 1,
+        .v_band_base = prm->v_band_base,
+        .v_band_size = prm->v_band_size,
+    };
+    const int pad_size = w.pad_size;
+
+    memset(prm->histograms, 0, width * (prm->v_band_size + 1) * sizeof(uint16_t));
+
+    for (int i = 0; i < pad_size; i++) {
+        if (ms) spatial_mask_advance(ms, i + mask_ahead);
+        filter_mode_run(&fm, i + 1);
+        for (int j = 0; j < pad_size; j++)
+            update_histogram_add_edge_first_pass(&w, i, j);
+        for (int j = pad_size; j < width - pad_size - 1; j++)
+            update_histogram_add_first_pass(&w, i, j);
+        for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++)
+            update_histogram_add_edge_first_pass(&w, i, j);
+    }
+
+    for (int i = 0; i < pad_size + 1; i++) {
+        if (ms) spatial_mask_advance(ms, i + pad_size + mask_ahead);
+        filter_mode_run(&fm, i + pad_size + 1);
+        if (i + pad_size < height) {
+            for (int j = 0; j < pad_size; j++)
+                update_histogram_add_edge(&w, i, j);
+            for (int j = pad_size; j < width - pad_size - 1; j++)
+                update_histogram_add(&w, i, j);
+            for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++)
+                update_histogram_add_edge(&w, i, j);
+        }
+        calculate_c_values_row(&w, prm, i, out->list);
+        if (out->decimate) decimate(out->decimate, &dec_next, pic, mask_pic, &fm, ms, height, i - pad_size);
+    }
+
+    for (int i = pad_size + 1; i < height - pad_size; i++) {
+        if (ms) spatial_mask_advance(ms, i + pad_size + mask_ahead);
+        filter_mode_run(&fm, i + pad_size + 1);
+        for (int j = 0; j < pad_size; j++)
+            uh_slide_edge(&w, i, j);
+        for (int j = pad_size; j < width - pad_size - 1; j++)
+            uh_slide(&w, i, j);
+        for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++)
+            uh_slide_edge(&w, i, j);
+        calculate_c_values_row(&w, prm, i, out->list);
+        if (out->decimate) decimate(out->decimate, &dec_next, pic, mask_pic, &fm, ms, height, i - pad_size);
+    }
+
+    for (int i = height - pad_size; i < height; i++) {
+        if (i - pad_size - 1 >= 0) {
+            for (int j = 0; j < pad_size; j++)
+                update_histogram_subtract_edge(&w, i, j);
+            for (int j = pad_size; j < width - pad_size - 1; j++)
+                update_histogram_subtract(&w, i, j);
+            for (int j = MAX(width - pad_size - 1, pad_size); j < width; j++)
+                update_histogram_subtract_edge(&w, i, j);
+        }
+        calculate_c_values_row(&w, prm, i, out->list);
+        if (out->decimate) decimate(out->decimate, &dec_next, pic, mask_pic, &fm, ms, height, i - pad_size);
+    }
+
+    if (ms) spatial_mask_advance(ms, height + (MASK_FILTER_SIZE >> 1) - 1);
+    filter_mode_run(&fm, height - 1);
+
+    if (out->decimate) decimate(out->decimate, &dec_next, pic, mask_pic, &fm, ms, height, height);
+
+    if (mask_args && mask_args->source_max && ss.max_val_seen > *mask_args->source_max)
+        *mask_args->source_max = ss.max_val_seen;
+}
+
+void high_res_speedup_scale0(const CambiMaskArgs *mask_args, VmafPicture *mask_ring,
+                             VmafPicture *out_image, VmafPicture *out_mask,
+                             int width, int height, unsigned out_width, unsigned out_height) {
+    SourceState ss;
+    source_init(&ss, mask_args->source, mask_args->source_dither, mask_args->source_buffer, width, height);
+    SpatialMaskState ms;
+    spatial_mask_init(&ms, mask_ring, mask_args, &ss, width, height);
+
+    const uint16_t *mask_src = mask_ring->data[0];
+    const unsigned mask_rm = ring_mask(mask_ring);
+    const ptrdiff_t mask_src_stride = mask_ring->stride[0] >> 1;
+    uint16_t *dst_img = out_image->data[0];
+    uint16_t *dst_mask = out_mask->data[0];
+    const ptrdiff_t dst_stride = out_image->stride[0] >> 1;
+    const ptrdiff_t dst_mask_stride = out_mask->stride[0] >> 1;
+
+    for (unsigned j = 0; j < out_height; j++) {
+        const int r = 2 * (int)j;
+        spatial_mask_advance(&ms, r + ms.pad);
+        decimate_row(&ss.ring[(size_t)(r & (CAMBI_SOURCE_RING_ROWS - 1)) * ss.ring_stride],
+                     &dst_img[j * dst_stride], out_width);
+        decimate_row(&mask_src[(ptrdiff_t)((unsigned)r & mask_rm) * mask_src_stride],
+                     &dst_mask[j * dst_mask_stride], out_width);
+    }
+
+    if (mask_args->source_max && ss.max_val_seen > *mask_args->source_max)
+        *mask_args->source_max = ss.max_val_seen;
+}
+
+static void resample_nearest(const VmafPicture *in, VmafPicture *out, unsigned out_w, unsigned out_h) {
+    const float ratio_x = (float)in->w[0] / out_w;
+    const float ratio_y = (float)in->h[0] / out_h;
+    const float start_x = ratio_x / 2 - 0.5;
+    const float start_y = ratio_y / 2 - 0.5;
+    const bool hbd = in->bpc > 8;
+    const ptrdiff_t stride = in->stride[0] >> hbd;
+    const ptrdiff_t out_stride = out->stride[0] >> hbd;
+
+    float y = start_y;
+    for (unsigned i = 0; i < out_h; i++) {
+        const unsigned ori_y = (int)(y + 0.5);
+        float x = start_x;
+        if (hbd) {
+            const uint16_t *src = (const uint16_t *)in->data[0] + ori_y * stride;
+            uint16_t *dst = (uint16_t *)out->data[0] + i * out_stride;
+            for (unsigned j = 0; j < out_w; j++, x += ratio_x) dst[j] = src[(unsigned)(int)(x + 0.5)];
+        } else {
+            const uint8_t *src = (const uint8_t *)in->data[0] + ori_y * stride;
+            uint8_t *dst = (uint8_t *)out->data[0] + i * out_stride;
+            for (unsigned j = 0; j < out_w; j++, x += ratio_x) dst[j] = src[(unsigned)(int)(x + 0.5)];
+        }
+        y += ratio_y;
+    }
+    out->w[0] = out_w;
+    out->h[0] = out_h;
+}
+
+static int cambi_score(CambiState *s, const VmafPicture *source, bool is_src, int index,
+                       double *score) {
+    VmafPicture *mask_ring = s->high_res_speedup ? NULL : &s->mask_ring;
+    VmafPicture *image_ring = s->high_res_speedup ? NULL : &s->image_ring;
+    const CambiCValueParams *prm = &s->prm[is_src];
+    CambiMaskArgs *mask_args = &s->mask_args[is_src];
+    const int width = is_src ? s->src_width : s->enc_width;
+    const int height = is_src ? s->src_height : s->enc_height;
 
     double scores_per_scale[NUM_SCALES];
-    VmafPicture *image = &pics[0];
-    VmafPicture *mask = &pics[1];
+    VmafPicture *image = image_ring ? image_ring : &s->pics[0];
+    VmafPicture *mask = mask_ring ? mask_ring : &s->pics[1];
 
     int scaled_width = width;
     int scaled_height = height;
 
-    get_spatial_mask(image, mask, buffers.mask_dp, buffers.derivative_buffer, width, height, derivative_callback, compute_dp_row_callback, compute_mask_row_callback);
-    for (unsigned scale = 0; scale < NUM_SCALES; scale++) {
-        if (scale > 0 || cambi_high_res_speedup) {
-            scaled_width = (scaled_width + 1) >> 1;
-            scaled_height = (scaled_height + 1) >> 1;
-            decimate_callback(image, scaled_width, scaled_height);
-            decimate_callback(mask, scaled_width, scaled_height);
-        }
+    mask_args->source = source;
+    s->source_max = 0;
 
-        filter_mode_callback(image, scaled_width, scaled_height, buffers.filter_mode_buffer);
-
-        calc_c_values_callback(image, mask, buffers.c_values, buffers.c_values_histograms, window_size,
-                               num_diffs, tvi_for_diff, vlt_luma, buffers.diff_weights, buffers.all_diffs, scaled_width, scaled_height);
-
-        if (write_heatmaps) {
-            int err = dump_c_values(heatmaps_files, buffers.c_values, scaled_width, scaled_height, scale, window_size,
-                                    num_diffs, buffers.diff_weights, frame);
-            if (err) return err;
-        }
-
-        double pooled;
-        if (!spatial_pooling_sparse(buffers.c_values, topk, scaled_width, scaled_height, &pooled))
-            pooled = spatial_pooling(buffers.c_values, topk, scaled_width, scaled_height);
-        scores_per_scale[scale] = pooled;
+    if (s->high_res_speedup) {
+        s->high_res_speedup_scale0(mask_args, &s->mask_ring, image,
+                                   mask, width, height, (width + 1) >> 1,
+                                   (height + 1) >> 1);
     }
 
-    uint16_t pixels_in_window = get_pixels_in_window(window_size);
+    for (unsigned scale = 0; scale < NUM_SCALES; scale++) {
+        if (scale > 0 || s->high_res_speedup) {
+            scaled_width = (scaled_width + 1) >> 1;
+            scaled_height = (scaled_height + 1) >> 1;
+        }
+
+        const bool from_rings = image_ring && scale == 0;
+        const CambiDecimateOut decimate_out = {
+            .image = from_rings ? &s->pics[0] : image,
+            .mask = from_rings ? &s->pics[1] : mask,
+            .width = (scaled_width + 1) >> 1,
+            .height = (scaled_height + 1) >> 1,
+        };
+        s->clist.count = 0;
+
+        const bool has_next = scale + 1 < NUM_SCALES;
+
+        CambiKernelOut kernel_out = {
+            .decimate = has_next ? &decimate_out : NULL,
+            .list = &s->clist,
+        };
+        s->calculate_c_values(image, mask, prm, scaled_width, scaled_height,
+                              (!s->high_res_speedup && scale == 0) ? mask_args : NULL,
+                              &kernel_out);
+        if (has_next) {
+            image = decimate_out.image;
+            mask = decimate_out.mask;
+        }
+
+        if (s->heatmaps_path && !is_src) {
+            dump_c_values(s->heatmaps_files, s->heatmap_row, &s->clist,
+                          scaled_width, scaled_height, scale, prm->window_size,
+                          prm->num_diffs, prm->diff_weights, index);
+        }
+
+        scores_per_scale[scale] =
+            spatial_pooling_list(&s->clist, s->pooling_topk, scaled_width, scaled_height);
+
+        if (scale == 0 && !valid_input(source->bpc, s->source_max))
+            return -EINVAL;
+    }
+
+    uint16_t pixels_in_window = get_pixels_in_window(prm->window_size);
     *score = weight_scores_per_scale(scores_per_scale, pixels_in_window);
     return 0;
 }
 
-static int preprocess_and_extract_cambi(CambiState *s, VmafPicture *pic, double *score, bool is_src, int frame) {
+static int preprocess_and_extract_cambi(CambiState *s, VmafPicture *pic, double *score,
+                                        bool is_src, int index) {
     int width = is_src ? s->src_width : s->enc_width;
     int height = is_src ? s->src_height : s->enc_height;
-    int window_size = is_src ? s->src_window_size : s->window_size;
-    int num_diffs = 1 << s->max_log_contrast;
 
-    int err = cambi_preprocessing(pic, &s->pics[0], width, height, s->enc_bitdepth);
-    if (err) return err;
-
-    bool write_heatmaps = s->heatmaps_path && !is_src;
-    double topk;
-    /* use the original topk setting if it has a non-default value, else use the cambi_topk one */
-    if (s->topk != DEFAULT_CAMBI_TOPK_POOLING) {
-        topk = s->topk;
-    } else {
-        topk = s->cambi_topk;
+    const VmafPicture *source = pic;
+    if ((int) pic->w[0] != width || (int) pic->h[0] != height) {
+        if (!s->use_resampled) return -EINVAL;
+        resample_nearest(pic, &s->resampled, width, height);
+        source = &s->resampled;
     }
-    err = cambi_score(s->pics, window_size, topk, num_diffs, s->buffers.tvi_for_diff, s->vlt_luma,
-                      s->buffers, s->derivative_callback, s->calc_c_values_callback,
-                      s->filter_mode_callback, s->decimate_callback, s->compute_dp_row_callback, s->compute_mask_row_callback, score,
-                      write_heatmaps, s->heatmaps_files, width, height, frame, (bool) s->cambi_high_res_speedup);
 
-    if (err) return err;
-
-    return 0;
-}
-
-static double combine_dist_src_scores(double dist_score, double src_score) {
-    return MAX(0, dist_score - src_score);
+    return cambi_score(s, source, is_src, index, score);
 }
 
 static int extract(VmafFeatureExtractor *fex,
@@ -1412,62 +1256,30 @@ static int extract(VmafFeatureExtractor *fex,
     (void)dist_pic_90;
 
     CambiState *s = fex->priv;
-    double dist_score;
+
+    double dist_score, src_score;
     int err = preprocess_and_extract_cambi(s, dist_pic, &dist_score, false, index);
     if (err) return err;
 
     err = vmaf_feature_collector_append_with_dict(
-        feature_collector, s->feature_name_dict, "Cambi_feature_cambi_score", MIN(dist_score, s->cambi_max_val), index
-    );
+        feature_collector, s->feature_name_dict, "Cambi_feature_cambi_score",
+        MIN(dist_score, s->cambi_max_val), index);
     if (err) return err;
 
-    if (s->full_ref) {
-        double src_score;
-        int err = preprocess_and_extract_cambi(s, ref_pic, &src_score, true, index);
-        if (err) return err;
+    if (!s->full_ref) return 0;
 
-        err = vmaf_feature_collector_append_with_dict(
-            feature_collector, s->feature_name_dict, "cambi_source", MIN(src_score, s->cambi_max_val), index
-        );
-        if (err) return err;
+    err = preprocess_and_extract_cambi(s, ref_pic, &src_score, true, index);
+    if (err) return err;
 
-        double combined_score = combine_dist_src_scores(dist_score, src_score);
-        err = vmaf_feature_collector_append_with_dict(
-            feature_collector, s->feature_name_dict, "cambi_full_reference", MIN(combined_score, s->cambi_max_val), index
-        );
-        if (err) return err;
-    }
+    err = vmaf_feature_collector_append_with_dict(
+        feature_collector, s->feature_name_dict, "cambi_source",
+        MIN(src_score, s->cambi_max_val), index);
+    if (err) return err;
 
-    return 0;
-}
-
-static int close_cambi(VmafFeatureExtractor *fex) {
-    CambiState *s = fex->priv;
-
-    int err = 0;
-    for (unsigned i = 0; i < PICS_BUFFER_SIZE; i++)
-        err |= vmaf_picture_unref(&s->pics[i]);
-
-    aligned_free(s->buffers.tvi_for_diff);
-    aligned_free(s->buffers.c_values);
-    aligned_free(s->buffers.c_values_histograms);
-    aligned_free(s->buffers.mask_dp);
-    aligned_free(s->buffers.filter_mode_buffer);
-    aligned_free(s->buffers.diffs_to_consider);
-    aligned_free(s->buffers.diff_weights);
-    aligned_free(s->buffers.all_diffs);
-    aligned_free(s->buffers.derivative_buffer);
-
-    if (s->heatmaps_path) {
-        for (int scale = 0; scale < NUM_SCALES; scale++) {
-            fclose(s->heatmaps_files[scale]);
-        }
-    }
-
-    if (s->feature_name_dict)
-        vmaf_dictionary_free(&s->feature_name_dict);
-
-    return err;
+    const double combined_score = MAX(0, dist_score - src_score);
+    return vmaf_feature_collector_append_with_dict(
+        feature_collector, s->feature_name_dict, "cambi_full_reference",
+        MIN(combined_score, s->cambi_max_val), index);
 }
 
 static const char *provided_features[] = {

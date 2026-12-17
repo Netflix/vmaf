@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <checkasm/checkasm.h>
 #include <checkasm/test.h>
@@ -34,383 +35,122 @@
 #include "feature/x86/cambi_avx2.h"
 #endif
 
-typedef void (*derivative_fn)(const uint16_t *image_data,
-                               uint16_t *derivative_buffer, int width,
-                               int height, int row, int stride);
+typedef void (*calculate_c_values_fn)(VmafPicture *, const VmafPicture *, const CambiCValueParams *, int, int,
+                         const CambiMaskArgs *, CambiKernelOut *);
+typedef void (*high_res_speedup_scale0_fn)(const CambiMaskArgs *, VmafPicture *, VmafPicture *, VmafPicture *,
+                                           int, int, unsigned, unsigned);
 
-static derivative_fn get_derivative(unsigned cpu_flags)
+static calculate_c_values_fn get_calculate_c_values(unsigned cpu_flags)
 {
+    calculate_c_values_fn fn = calculate_c_values;
 #if ARCH_X86
-    derivative_fn fn = get_derivative_data_for_row;
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = get_derivative_data_for_row_avx2;
-    return fn;
-#else
-    (void) cpu_flags;
-    return 0;
-#endif
-}
-
-#define MAX_WIDTH  256
-#define MAX_HEIGHT 32
-
-static const struct { int w, h; } sizes[] = {
-    { 4,   4  },
-    { 16,  16 },
-    { 173, 9  },
-    { MAX_WIDTH, MAX_HEIGHT },
-};
-
-static void check_get_derivative_data_for_row(void)
-{
-    CHECKASM_ALIGN(uint16_t image[MAX_WIDTH * MAX_HEIGHT]);
-    CHECKASM_ALIGN(uint16_t deriv_c[MAX_WIDTH]);
-    CHECKASM_ALIGN(uint16_t deriv_a[MAX_WIDTH]);
-
-    checkasm_declare(void, const uint16_t *, uint16_t *, int, int, int, int);
-
-    if (checkasm_check_func(get_derivative(checkasm_get_cpu_flags()),
-                             "get_derivative_data_for_row"))
-    {
-        INITIALIZE_BUF(image);
-
-        for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++) {
-            const int w = sizes[i].w, h = sizes[i].h;
-
-            for (int row = 0; row < h; row += (h > 4 ? h / 3 + 1 : 1)) {
-                CLEAR_BUF(deriv_c);
-                CLEAR_BUF(deriv_a);
-
-                checkasm_call_ref(image, deriv_c, w, h, row, w);
-                checkasm_call_new(image, deriv_a, w, h, row, w);
-
-                char name[64];
-                snprintf(name, sizeof(name), "%dx%d_row%d", w, h, row);
-                checkasm_check1d(uint16_t, deriv_c, deriv_a, w, name);
-            }
-        }
-
-        checkasm_bench_new(image, deriv_a, MAX_WIDTH, MAX_HEIGHT, 0,
-                            MAX_WIDTH);
-    }
-}
-
-typedef void (*compute_dp_row_fn)(uint32_t *dp_curr, const uint32_t *dp_prev,
-                                   const uint16_t *deriv, int width,
-                                   int pad_size, bool deriv_valid);
-typedef void (*compute_mask_row_fn)(uint16_t *mask_row,
-                                     const uint32_t *dp_bottom,
-                                     const uint32_t *dp_top, int width,
-                                     int pad_size, uint32_t mask_index);
-typedef void (*decimate_fn)(VmafPicture *image, unsigned width,
-                             unsigned height);
-typedef void (*filter_mode_fn)(const VmafPicture *image, int width,
-                                int height, uint16_t *buffer);
-typedef void (*calc_c_values_fn)(VmafPicture *pic, const VmafPicture *mask_pic,
-                                  float *c_values, uint16_t *histograms,
-                                  uint16_t window_size,
-                                  const uint16_t num_diffs,
-                                  const uint16_t *tvi_for_diff,
-                                  uint16_t vlt_luma, const int *diff_weights,
-                                  const int *all_diffs, int width, int height);
-
-static compute_dp_row_fn get_compute_dp_row(unsigned cpu_flags)
-{
-#if ARCH_X86
-    compute_dp_row_fn fn = compute_dp_row;
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = compute_dp_row_avx2;
-    return fn;
-#else
-    (void) cpu_flags;
-    return 0;
-#endif
-}
-
-static compute_mask_row_fn get_compute_mask_row(unsigned cpu_flags)
-{
-#if ARCH_X86
-    compute_mask_row_fn fn = compute_mask_row;
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = compute_mask_row_avx2;
-    return fn;
-#else
-    (void) cpu_flags;
-    return 0;
-#endif
-}
-
-static decimate_fn get_decimate(unsigned cpu_flags)
-{
-#if ARCH_X86
-    decimate_fn fn = decimate;
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = decimate_avx2;
-    return fn;
-#else
-    (void) cpu_flags;
-    return 0;
-#endif
-}
-
-static filter_mode_fn get_filter_mode(unsigned cpu_flags)
-{
-#if ARCH_X86
-    filter_mode_fn fn = filter_mode;
-    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
-        fn = filter_mode_avx2;
-    return fn;
-#else
-    (void) cpu_flags;
-    return 0;
-#endif
-}
-
-static calc_c_values_fn get_calc_c_values(unsigned cpu_flags)
-{
-#if ARCH_X86
-    calc_c_values_fn fn = calculate_c_values;
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = calculate_c_values_avx2;
-    return fn;
 #else
     (void) cpu_flags;
-    return 0;
 #endif
+    return fn;
 }
 
-static const struct { unsigned w, h; } pic_sizes[] = {
-    { 32, 32 },
-    { 64, 48 },
-    { 173, 65 },
-};
-
-#define DP_MAX_WIDTH 256
-#define DP_MAX_PAD   8
-#define DP_MAX_LEN   (DP_MAX_WIDTH + 2 * DP_MAX_PAD + 1)
-
-static const struct { int width, pad_size; } dp_row_sizes[] = {
-    { 4,           1 },
-    { 8,           3 },
-    { 16,          3 },
-    { 37,          3 },
-    { 173,         3 },
-    { DP_MAX_WIDTH, 7 },
-};
-
-static void check_compute_dp_row(void)
+static high_res_speedup_scale0_fn get_high_res_speedup_scale0(unsigned cpu_flags)
 {
-    CHECKASM_ALIGN(uint32_t dp_prev[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint32_t dp_curr_c[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint32_t dp_curr_a[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint16_t deriv[DP_MAX_WIDTH]);
-
-    checkasm_declare(void, uint32_t *, const uint32_t *, const uint16_t *,
-                      int, int, bool);
-
-    if (!checkasm_check_func(get_compute_dp_row(checkasm_get_cpu_flags()),
-                              "compute_dp_row"))
-        return;
-
-    INITIALIZE_BUF(dp_prev);
-    INITIALIZE_BUF(deriv);
-
-    for (size_t i = 0; i < sizeof(dp_row_sizes) / sizeof(*dp_row_sizes); i++) {
-        const int width = dp_row_sizes[i].width;
-        const int pad_size = dp_row_sizes[i].pad_size;
-
-        for (int pass = 0; pass < 2; pass++) {
-            const bool deriv_valid = pass == 0;
-
-            CLEAR_BUF(dp_curr_c);
-            CLEAR_BUF(dp_curr_a);
-
-            checkasm_call_ref(dp_curr_c, dp_prev, deriv, width, pad_size,
-                               deriv_valid);
-            checkasm_call_new(dp_curr_a, dp_prev, deriv, width, pad_size,
-                               deriv_valid);
-
-            char name[64];
-            snprintf(name, sizeof(name), "w%d_pad%d_valid%d", width,
-                      pad_size, deriv_valid);
-            checkasm_check1d(uint32_t, dp_curr_c, dp_curr_a,
-                              width + 2 * pad_size + 1, name);
-        }
-    }
-
-    checkasm_bench_new(dp_curr_a, dp_prev, deriv, DP_MAX_WIDTH, DP_MAX_PAD,
-                        true);
+    high_res_speedup_scale0_fn fn = high_res_speedup_scale0;
+#if ARCH_X86
+    if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
+        fn = high_res_speedup_scale0_avx2;
+#else
+    (void) cpu_flags;
+#endif
+    return fn;
 }
 
-static void build_dp_row_pair(uint32_t *dp_top, uint32_t *dp_bottom,
-                               int width, int pad_size)
+static void fill_source(VmafPicture *src, const uint16_t *v10, unsigned w, unsigned h)
 {
-    CHECKASM_ALIGN(uint32_t dp_zero[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint16_t deriv1[DP_MAX_WIDTH]);
-    CHECKASM_ALIGN(uint16_t deriv2[DP_MAX_WIDTH]);
-
-    CLEAR_BUF(dp_zero);
-    checkasm_clear(dp_top, DP_MAX_LEN * sizeof(*dp_top));
-    checkasm_clear(dp_bottom, DP_MAX_LEN * sizeof(*dp_bottom));
-    INITIALIZE_BUF(deriv1);
-    INITIALIZE_BUF(deriv2);
-    for (int j = 0; j < width; j++) {
-        deriv1[j] &= 0xff;
-        deriv2[j] &= 0xff;
-    }
-
-    compute_dp_row(dp_top, dp_zero, deriv1, width, pad_size, true);
-    compute_dp_row(dp_bottom, dp_top, deriv2, width, pad_size, true);
+    const int bpc = src->bpc;
+    for (unsigned r = 0; r < h; r++)
+        for (unsigned c = 0; c < w; c++) {
+            const uint16_t v = v10[r * w + c];
+            if (bpc == 8)
+                ((uint8_t *) src->data[0])[r * src->stride[0] + c] = (uint8_t) (v >> 2);
+            else
+                ((uint16_t *) src->data[0])[r * (src->stride[0] / 2) + c] = (uint16_t) (bpc >= 10 ?
+                    (v << (bpc - 10)) | (bpc > 10 ? checkasm_rand_uint32() & ((1u << (bpc - 10)) - 1) : 0) : v);
+        }
 }
 
-static void check_compute_mask_row(void)
+static void alloc_pic(VmafPicture *pic, unsigned w, unsigned h)
 {
-    CHECKASM_ALIGN(uint32_t dp_bottom[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint32_t dp_top[DP_MAX_LEN]);
-    CHECKASM_ALIGN(uint16_t mask_row_c[DP_MAX_WIDTH]);
-    CHECKASM_ALIGN(uint16_t mask_row_a[DP_MAX_WIDTH]);
-
-    checkasm_declare(void, uint16_t *, const uint32_t *, const uint32_t *,
-                      int, int, uint32_t);
-
-    if (!checkasm_check_func(get_compute_mask_row(checkasm_get_cpu_flags()),
-                              "compute_mask_row"))
-        return;
-
-    const uint32_t mask_index = 32;
-
-    for (size_t i = 0; i < sizeof(dp_row_sizes) / sizeof(*dp_row_sizes); i++) {
-        const int width = dp_row_sizes[i].width;
-        const int pad_size = dp_row_sizes[i].pad_size;
-
-        build_dp_row_pair(dp_top, dp_bottom, width, pad_size);
-
-        CLEAR_BUF(mask_row_c);
-        CLEAR_BUF(mask_row_a);
-
-        checkasm_call_ref(mask_row_c, dp_bottom, dp_top, width, pad_size,
-                           mask_index);
-        checkasm_call_new(mask_row_a, dp_bottom, dp_top, width, pad_size,
-                           mask_index);
-
-        char name[64];
-        snprintf(name, sizeof(name), "w%d_pad%d", width, pad_size);
-        checkasm_check1d(uint16_t, mask_row_c, mask_row_a, width, name);
+    if (vmaf_picture_alloc(pic, VMAF_PIX_FMT_YUV400P, 10, w, h)) {
+        fprintf(stderr, "picture allocation failed\n");
+        exit(1);
     }
-
-    build_dp_row_pair(dp_top, dp_bottom, DP_MAX_WIDTH, DP_MAX_PAD);
-    checkasm_bench_new(mask_row_a, dp_bottom, dp_top, DP_MAX_WIDTH,
-                        DP_MAX_PAD, mask_index);
+    memset(pic->data[0], 0xAB, (size_t) pic->stride[0] * h);
 }
 
-static void check_decimate(void)
+static void check_pic(const VmafPicture *expected, const VmafPicture *got, unsigned w, unsigned rows,
+                      const char *what, unsigned width, unsigned height, int mode)
 {
-    checkasm_declare(void, VmafPicture *, unsigned, unsigned);
-
-    if (!checkasm_check_func(get_decimate(checkasm_get_cpu_flags()),
-                              "decimate"))
-        return;
-
-    for (size_t i = 0; i < sizeof(pic_sizes) / sizeof(*pic_sizes); i++) {
-        const unsigned out_w = pic_sizes[i].w, out_h = pic_sizes[i].h;
-
-        VmafPicture pic_c, pic_a;
-        if (vmaf_picture_alloc(&pic_c, VMAF_PIX_FMT_YUV400P, 10, out_w * 2,
-                                out_h * 2))
-            continue;
-        if (vmaf_picture_alloc(&pic_a, VMAF_PIX_FMT_YUV400P, 10, out_w * 2,
-                                out_h * 2))
-        {
-            vmaf_picture_unref(&pic_c);
-            continue;
-        }
-
-        uint16_t *dc = pic_c.data[0], *da = pic_a.data[0];
-        const ptrdiff_t stride_c = pic_c.stride[0] / sizeof(uint16_t);
-        const ptrdiff_t stride_a = pic_a.stride[0] / sizeof(uint16_t);
-        for (unsigned r = 0; r < out_h * 2; r++) {
-            for (unsigned c = 0; c < out_w * 2; c++) {
-                const uint16_t v = (uint16_t) checkasm_rand_uint32() & 0x3ff;
-                dc[r * stride_c + c] = v;
-                da[r * stride_a + c] = v;
-            }
-        }
-
-        checkasm_call_ref(&pic_c, out_w, out_h);
-        checkasm_call_new(&pic_a, out_w, out_h);
-
-        checkasm_check2d(uint16_t, dc, stride_c, da, stride_a, out_w, out_h,
-                          "decimate");
-
-        checkasm_bench_new(&pic_a, out_w, out_h);
-
-        vmaf_picture_unref(&pic_c);
-        vmaf_picture_unref(&pic_a);
-    }
+    const uint16_t *e = expected->data[0], *g = got->data[0];
+    const ptrdiff_t es = expected->stride[0] / sizeof(uint16_t), gs = got->stride[0] / sizeof(uint16_t);
+    for (unsigned r = 0; r < rows; r++)
+        for (unsigned c = 0; c < w; c++)
+            if (e[r * es + c] != g[r * gs + c] && checkasm_fail())
+                fprintf(stderr, "%ux%u mode %d %s (%u,%u): expected %u, got %u\n",
+                        width, height, mode, what, r, c, e[r * es + c], g[r * gs + c]);
 }
 
-static void check_filter_mode(void)
+typedef struct Run {
+    VmafPicture pic, mask, out_img, out_mask;
+    uint32_t *dp;
+    uint16_t *src_buffer, *hist, *fbuf;
+    CambiCList list;
+    uint16_t source_max;
+} Run;
+
+static void run_alloc(Run *r, unsigned w, unsigned h, unsigned pic_rows, unsigned mask_rows,
+                      unsigned out_w, unsigned out_h, uint16_t v_band_size)
 {
-    checkasm_declare(void, const VmafPicture *, int, int, uint16_t *);
+    alloc_pic(&r->pic, w, pic_rows);
+    alloc_pic(&r->mask, w, mask_rows);
+    alloc_pic(&r->out_img, out_w, out_h);
+    alloc_pic(&r->out_mask, out_w, out_h);
+    r->dp = malloc((size_t) (w + 2 * MASK_FILTER_SIZE) * (MASK_FILTER_SIZE + 2) * sizeof(uint32_t));
+    r->src_buffer = malloc(CAMBI_SOURCE_BUFFER_ROWS * (size_t) ((w + 31) & ~31) * sizeof(uint16_t));
+    r->hist = malloc((size_t) w * (v_band_size + 1) * sizeof(uint16_t));
+    r->fbuf = malloc(3 * (size_t) w * sizeof(uint16_t));
+    r->list.idx = malloc((w * h + 8) * sizeof(uint32_t));
+    r->list.val = malloc((w * h + 8) * sizeof(float));
+    r->list.count = 0;
+    r->source_max = 0;
+}
 
-    if (!checkasm_check_func(get_filter_mode(checkasm_get_cpu_flags()),
-                              "filter_mode"))
-        return;
-
-    for (size_t i = 0; i < sizeof(pic_sizes) / sizeof(*pic_sizes); i++) {
-        const unsigned w = pic_sizes[i].w, h = pic_sizes[i].h;
-
-        VmafPicture pic_c, pic_a;
-        if (vmaf_picture_alloc(&pic_c, VMAF_PIX_FMT_YUV400P, 10, w, h))
-            continue;
-        if (vmaf_picture_alloc(&pic_a, VMAF_PIX_FMT_YUV400P, 10, w, h)) {
-            vmaf_picture_unref(&pic_c);
-            continue;
-        }
-
-        uint16_t *dc = pic_c.data[0], *da = pic_a.data[0];
-        const ptrdiff_t stride_c = pic_c.stride[0] / sizeof(uint16_t);
-        const ptrdiff_t stride_a = pic_a.stride[0] / sizeof(uint16_t);
-        for (unsigned r = 0; r < h; r++) {
-            for (unsigned c = 0; c < w; c++) {
-                const uint16_t v = (uint16_t) checkasm_rand_uint32() & 0x3ff;
-                dc[r * stride_c + c] = v;
-                da[r * stride_a + c] = v;
-            }
-        }
-
-        uint16_t *buf_c = malloc(3 * w * sizeof(uint16_t));
-        uint16_t *buf_a = malloc(3 * w * sizeof(uint16_t));
-
-        checkasm_call_ref(&pic_c, (int) w, (int) h, buf_c);
-        checkasm_call_new(&pic_a, (int) w, (int) h, buf_a);
-
-        checkasm_check2d(uint16_t, dc, stride_c, da, stride_a, w, h,
-                          "filter_mode");
-
-        checkasm_bench_new(&pic_a, (int) w, (int) h, buf_a);
-
-        free(buf_c);
-        free(buf_a);
-        vmaf_picture_unref(&pic_c);
-        vmaf_picture_unref(&pic_a);
-    }
+static void run_free(Run *r)
+{
+    vmaf_picture_unref(&r->pic);
+    vmaf_picture_unref(&r->mask);
+    vmaf_picture_unref(&r->out_img);
+    vmaf_picture_unref(&r->out_mask);
+    free(r->dp);
+    free(r->src_buffer);
+    free(r->hist);
+    free(r->fbuf);
+    free(r->list.idx);
+    free(r->list.val);
 }
 
 static void check_calculate_c_values(void)
 {
-    checkasm_declare(void, VmafPicture *, const VmafPicture *, float *,
-                      uint16_t *, uint16_t, uint16_t, const uint16_t *,
-                      uint16_t, const int *, const int *, int, int);
+    checkasm_declare(void, VmafPicture *, const VmafPicture *, const CambiCValueParams *, int, int,
+                      const CambiMaskArgs *, CambiKernelOut *);
 
-    if (!checkasm_check_func(get_calc_c_values(checkasm_get_cpu_flags()),
+    if (!checkasm_check_func(get_calculate_c_values(checkasm_get_cpu_flags()),
                               "calculate_c_values"))
         return;
 
     const uint16_t num_diffs = 4;
     uint16_t *diffs_to_consider = NULL;
     int *diff_weights = NULL, *all_diffs = NULL;
-    if (set_contrast_arrays(num_diffs, &diffs_to_consider, &diff_weights,
+    if (init_contrast_arrays(num_diffs, &diffs_to_consider, &diff_weights,
                              &all_diffs))
         return;
 
@@ -419,106 +159,207 @@ static void check_calculate_c_values(void)
     vmaf_luminance_init_luma_range(&luma_range, 10, VMAF_PIXEL_RANGE_LIMITED);
     vmaf_luminance_init_eotf(&eotf, "bt1886");
 
-    uint16_t *tvi_for_diff = malloc(num_diffs * sizeof(uint16_t));
+    uint16_t tvi_variants[3][4];
+    uint16_t vlt_variants[3];
+    uint16_t base_variants[3], size_variants[3];
     for (int d = 0; d < num_diffs; d++) {
-        tvi_for_diff[d] = (uint16_t) (get_tvi_for_diff(diffs_to_consider[d],
-                                                        0.019, 10, luma_range,
-                                                        eotf) +
-                                       num_diffs);
+        tvi_variants[0][d] = (uint16_t) (get_tvi_for_diff(diffs_to_consider[d], 0.019, 10, luma_range,
+                                                          eotf) + num_diffs);
+        tvi_variants[1][d] = tvi_variants[0][d];
+        tvi_variants[2][d] = (uint16_t) (70 + d);
     }
-    const uint16_t vlt_luma = (uint16_t) get_vlt_luma(0.0, luma_range, eotf);
+    vlt_variants[0] = vlt_variants[2] = (uint16_t) get_vlt_luma(0.0, luma_range, eotf);
+    vlt_variants[1] = 72;
+    for (int v = 0; v < 3; v++) {
+        const int v_lo_signed = (int) vlt_variants[v] - 3 * (int) num_diffs + 1;
+        base_variants[v] = v_lo_signed > 0 ? (uint16_t) v_lo_signed : 0;
+        size_variants[v] = tvi_variants[v][num_diffs - 1] + 1 - base_variants[v];
+    }
+    const uint16_t v_band_size = size_variants[0];
 
-    const uint16_t window_size = 15;
-    const int v_lo_signed = (int) vlt_luma - 3 * (int) num_diffs + 1;
-    const uint16_t v_band_base = v_lo_signed > 0 ? (uint16_t) v_lo_signed : 0;
-    const uint16_t v_band_size =
-        tvi_for_diff[num_diffs - 1] + 1 - v_band_base;
+    static const struct { unsigned w, h; uint16_t window; } cfgs[] = {
+        { 32, 32, 15 }, { 64, 48, 15 }, { 173, 65, 15 }, { 40, 16, 15 },
+        { 40, 17, 15 }, { 97, 70, 33 }, { 130, 37, 5 }, { 61, 4, 3 },
+        { 8, 20, 5 },
+        { 200, 40, 15 }, { 131, 50, 9 }, { 257, 33, 15 }, { 1920, 72, 15 },
+    };
+    const uint32_t mask_index = 14;
 
-    for (size_t i = 0; i < sizeof(pic_sizes) / sizeof(*pic_sizes); i++) {
-        const unsigned w = pic_sizes[i].w, h = pic_sizes[i].h;
+    for (int mode = 0; mode < 3; mode++) {
+    const int src_mode = mode == 2;
+    const int with_dec = mode >= 1;
+    for (size_t i = 0; i < sizeof(cfgs) / sizeof(*cfgs); i++) {
+        const unsigned w = cfgs[i].w, h = cfgs[i].h;
+        const uint16_t window_size = cfgs[i].window;
+        const unsigned out_w = (w + 1) >> 1, out_h = (h + 1) >> 1;
 
-        VmafPicture pic, mask_pic;
-        if (vmaf_picture_alloc(&pic, VMAF_PIX_FMT_YUV400P, 10, w, h))
-            continue;
-        if (vmaf_picture_alloc(&mask_pic, VMAF_PIX_FMT_YUV400P, 10, w, h)) {
-            vmaf_picture_unref(&pic);
-            continue;
-        }
+        unsigned ring_rows = 1;
+        while (ring_rows < (unsigned) window_size + 8) ring_rows <<= 1;
 
-        uint16_t *image = pic.data[0], *mask = mask_pic.data[0];
-        const ptrdiff_t stride = pic.stride[0] / sizeof(uint16_t);
-        const ptrdiff_t mask_stride = mask_pic.stride[0] / sizeof(uint16_t);
-        for (unsigned r = 0; r < h; r++) {
-            for (unsigned c = 0; c < w; c++) {
-                image[r * stride + c] =
-                    (uint16_t) checkasm_rand_uint32() & 0x3ff;
-                mask[r * mask_stride + c] =
-                    (uint16_t) (checkasm_rand_uint32() & 1);
+        Run c, a;
+        run_alloc(&c, w, h, src_mode ? ring_rows : h, src_mode ? ring_rows : h, out_w, out_h, v_band_size);
+        run_alloc(&a, w, h, src_mode ? ring_rows : h, src_mode ? ring_rows : h, out_w, out_h, v_band_size);
+
+        uint16_t *v10 = malloc((size_t) w * h * sizeof(uint16_t));
+        for (unsigned r = 0; r < h; r++)
+            for (unsigned x = 0; x < w; x++) {
+                uint16_t v = (uint16_t) (64 + ((r / 3 + x / 4) % 5));
+                if (checkasm_rand_uint32() % 10 == 0)
+                    v = (uint16_t) (64 + checkasm_rand_uint32() % 6);
+                v10[r * w + x] = v;
             }
-        }
 
-        float *c_values_c = malloc((size_t) w * h * sizeof(float));
-        float *c_values_a = malloc((size_t) w * h * sizeof(float));
-        uint16_t *hist_c =
-            malloc((size_t) w * v_band_size * sizeof(uint16_t));
-        uint16_t *hist_a =
-            malloc((size_t) w * v_band_size * sizeof(uint16_t));
-
-        checkasm_call_ref(&pic, &mask_pic, c_values_c, hist_c, window_size,
-                           num_diffs, tvi_for_diff, vlt_luma, diff_weights,
-                           all_diffs, (int) w, (int) h);
-        checkasm_call_new(&pic, &mask_pic, c_values_a, hist_a, window_size,
-                           num_diffs, tvi_for_diff, vlt_luma, diff_weights,
-                           all_diffs, (int) w, (int) h);
-
-        for (unsigned r = 0; r < h; r++) {
-            for (unsigned c = 0; c < w; c++) {
-                const float ref = c_values_c[r * w + c];
-                const float new = c_values_a[r * w + c];
-                if (ref != new) {
-                    if (checkasm_fail())
-                        fprintf(stderr,
-                                "%ux%u (%u,%u): expected %f, got %f\n", w, h,
-                                r, c, ref, new);
+        VmafPicture src_pic = { 0 };
+        const int src_bpc = (int[]){ 8, 10, 12, 16 }[i & 3];
+        const int src_dither = (i >> 2) & 1;
+        if (src_mode) {
+            if (vmaf_picture_alloc(&src_pic, VMAF_PIX_FMT_YUV400P, src_bpc, w, h)) exit(1);
+            fill_source(&src_pic, v10, w, h);
+        } else {
+            const ptrdiff_t stride = c.pic.stride[0] / sizeof(uint16_t);
+            for (unsigned r = 0; r < h; r++)
+                for (unsigned x = 0; x < w; x++) {
+                    ((uint16_t *) c.pic.data[0])[r * stride + x] = v10[r * w + x];
+                    ((uint16_t *) c.mask.data[0])[r * stride + x] = (i & 1) ?
+                        (uint16_t) (checkasm_rand_uint32() % 100 < 4) :
+                        (uint16_t) ((checkasm_rand_uint32() & 3) != 0);
                 }
-            }
+            memcpy(a.pic.data[0], c.pic.data[0], (size_t) c.pic.stride[0] * h);
+            memcpy(a.mask.data[0], c.mask.data[0], (size_t) c.mask.stride[0] * h);
         }
 
-        checkasm_bench_new(&pic, &mask_pic, c_values_a, hist_a, window_size,
-                            num_diffs, tvi_for_diff, vlt_luma, diff_weights,
-                            all_diffs, (int) w, (int) h);
+        const int variant = (int) ((i + mode) % 3);
+        const CambiCValueParams params = {
+            .window_size = window_size, .num_diffs = num_diffs, .vlt_luma = vlt_variants[variant],
+            .v_band_base = base_variants[variant], .v_band_size = size_variants[variant],
+            .tvi_for_diff = tvi_variants[variant], .diff_weights = diff_weights, .all_diffs = all_diffs,
+        };
+        Run *runs[2] = { &c, &a };
+        CambiCValueParams prm[2];
+        CambiMaskArgs mask_args[2];
+        CambiDecimateOut dec_out[2];
+        CambiKernelOut kernel_out[2];
+        for (int k = 0; k < 2; k++) {
+            prm[k] = params;
+            prm[k].histograms = runs[k]->hist;
+            prm[k].filter_mode_buffer = runs[k]->fbuf;
+            mask_args[k] = (CambiMaskArgs) {
+                .dp = runs[k]->dp, .mask_index = mask_index,
+                .source = src_mode ? &src_pic : NULL, .source_dither = src_dither,
+                .source_buffer = runs[k]->src_buffer, .source_max = &runs[k]->source_max,
+            };
+            dec_out[k] = (CambiDecimateOut) {
+                .image = &runs[k]->out_img, .mask = &runs[k]->out_mask, .width = out_w, .height = out_h,
+            };
+            kernel_out[k] = (CambiKernelOut) { .decimate = with_dec ? &dec_out[k] : NULL, .list = &runs[k]->list };
+        }
 
-        free(c_values_c);
-        free(c_values_a);
-        free(hist_c);
-        free(hist_a);
-        vmaf_picture_unref(&pic);
-        vmaf_picture_unref(&mask_pic);
+        checkasm_call_ref(&c.pic, &c.mask, &prm[0], (int) w, (int) h, src_mode ? &mask_args[0] : NULL, &kernel_out[0]);
+        checkasm_call_new(&a.pic, &a.mask, &prm[1], (int) w, (int) h, src_mode ? &mask_args[1] : NULL, &kernel_out[1]);
+        if (src_mode && w == 1920)
+            checkasm_bench_new(&a.pic, &a.mask, &prm[1], (int) w, (int) h, &mask_args[1],
+                               (a.list.count = 0, &kernel_out[1]));
+
+        if (c.list.count != a.list.count && checkasm_fail())
+            fprintf(stderr, "%ux%u mode %d window %u: %u c-values expected, got %u\n", w, h, mode,
+                    window_size, c.list.count, a.list.count);
+        for (uint32_t k = 0; k < c.list.count && k < a.list.count; k++) {
+            if ((c.list.idx[k] != a.list.idx[k] || c.list.val[k] != a.list.val[k]) && checkasm_fail())
+                fprintf(stderr, "%ux%u mode %d window %u c-value %u: expected (%u, %f), got (%u, %f)\n",
+                        w, h, mode, window_size, k, c.list.idx[k], c.list.val[k], a.list.idx[k], a.list.val[k]);
+        }
+        if (src_mode && src_bpc != 8 && c.source_max != a.source_max && checkasm_fail())
+            fprintf(stderr, "%ux%u mode %d source_max: expected %u, got %u\n",
+                    w, h, mode, c.source_max, a.source_max);
+
+        check_pic(&c.pic, &a.pic, w, src_mode ? ring_rows : h, "picture", w, h, mode);
+        check_pic(&c.mask, &a.mask, w, src_mode ? ring_rows : h, "mask", w, h, mode);
+        if (with_dec) {
+            check_pic(&c.out_img, &a.out_img, out_w, out_h, "next picture", w, h, mode);
+            check_pic(&c.out_mask, &a.out_mask, out_w, out_h, "next mask", w, h, mode);
+        }
+
+        if (src_mode) vmaf_picture_unref(&src_pic);
+        free(v10);
+        run_free(&c);
+        run_free(&a);
+    }
     }
 
-    free(tvi_for_diff);
     aligned_free(diffs_to_consider);
     aligned_free(diff_weights);
     aligned_free(all_diffs);
 }
 
+static void check_high_res_speedup_scale0(void)
+{
+    checkasm_declare(void, const CambiMaskArgs *, VmafPicture *, VmafPicture *, VmafPicture *,
+                      int, int, unsigned, unsigned);
+
+    if (!checkasm_check_func(get_high_res_speedup_scale0(checkasm_get_cpu_flags()), "high_res_speedup_scale0"))
+        return;
+
+    static const struct { unsigned w, h; } cfgs[] = {
+        { 32, 32 }, { 33, 35 }, { 64, 48 }, { 173, 65 }, { 97, 70 }, { 130, 37 },
+        { 257, 33 }, { 40, 17 }, { 200, 40 }, { 61, 5 }, { 8, 20 }, { 121, 63 }, { 1920, 72 },
+    };
+    const uint32_t mask_index = 14;
+
+    for (size_t i = 0; i < sizeof(cfgs) / sizeof(*cfgs); i++) {
+    for (int rep = 0; rep < 2; rep++) {
+        const unsigned w = cfgs[i].w, h = cfgs[i].h;
+        const unsigned ow = (w + 1) >> 1, oh = (h + 1) >> 1;
+        const int src_bpc = (int[]){ 8, 10, 12, 16 }[(i + rep) & 3];
+        const int dither = rep;
+
+        VmafPicture src;
+        if (vmaf_picture_alloc(&src, VMAF_PIX_FMT_YUV400P, src_bpc, w, h)) exit(1);
+
+        uint16_t *v10 = malloc((size_t) w * h * sizeof(uint16_t));
+        for (unsigned r = 0; r < h; r++)
+            for (unsigned x = 0; x < w; x++) {
+                uint16_t v = (uint16_t) (64 + ((r / 6 + x / 9) % 4) * 3);
+                if (checkasm_rand_uint32() % 100 < 8)
+                    v = (uint16_t) (64 + checkasm_rand_uint32() % 6);
+                v10[r * w + x] = v;
+            }
+        fill_source(&src, v10, w, h);
+
+        Run c, a;
+        run_alloc(&c, w, h, 1, 1, ow, oh, 1);
+        run_alloc(&a, w, h, 1, 1, ow, oh, 1);
+        const CambiMaskArgs args_c = {
+            .dp = c.dp, .mask_index = mask_index, .source = &src, .source_dither = dither,
+            .source_buffer = c.src_buffer, .source_max = &c.source_max,
+        };
+        const CambiMaskArgs args_a = {
+            .dp = a.dp, .mask_index = mask_index, .source = &src, .source_dither = dither,
+            .source_buffer = a.src_buffer, .source_max = &a.source_max,
+        };
+        checkasm_call_ref(&args_c, &c.mask, &c.out_img, &c.out_mask, (int) w, (int) h, ow, oh);
+        checkasm_call_new(&args_a, &a.mask, &a.out_img, &a.out_mask, (int) w, (int) h, ow, oh);
+        if (w == 1920)
+            checkasm_bench_new(&args_a, &a.mask, &a.out_img, &a.out_mask, (int) w, (int) h, ow, oh);
+
+        check_pic(&c.out_img, &a.out_img, ow, oh, "image", w, h, dither);
+        check_pic(&c.out_mask, &a.out_mask, ow, oh, "mask", w, h, dither);
+        if (src_bpc != 8 && c.source_max != a.source_max && checkasm_fail())
+            fprintf(stderr, "%ux%u bpc %d source_max: expected %u, got %u\n",
+                    w, h, src_bpc, c.source_max, a.source_max);
+
+        free(v10);
+        vmaf_picture_unref(&src);
+        run_free(&c);
+        run_free(&a);
+    }
+    }
+}
+
 void checkasm_check_cambi(void)
 {
-    check_get_derivative_data_for_row();
-    checkasm_report("get_derivative_data_for_row");
-
-    check_compute_dp_row();
-    checkasm_report("compute_dp_row");
-
-    check_compute_mask_row();
-    checkasm_report("compute_mask_row");
-
-    check_decimate();
-    checkasm_report("decimate");
-
-    check_filter_mode();
-    checkasm_report("filter_mode");
-
     check_calculate_c_values();
     checkasm_report("calculate_c_values");
+
+    check_high_res_speedup_scale0();
+    checkasm_report("high_res_speedup_scale0");
 }
