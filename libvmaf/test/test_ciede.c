@@ -75,11 +75,63 @@ static char *test_ciede4()
     return NULL;
 }
 
+static char *test_chroma_420_odd_size()
+{
+    static const unsigned expected[5][5] = {
+        { 1, 1, 2, 2, 2 },
+        { 1, 1, 2, 2, 2 },
+        { 3, 3, 4, 4, 4 },
+        { 3, 3, 4, 4, 4 },
+        { 3, 3, 4, 4, 4 },
+    };
+    const unsigned depths[] = { 8, 10 };
+    for (unsigned d = 0; d < sizeof(depths) / sizeof(*depths); d++) {
+        const unsigned bpc = depths[d];
+        VmafPicture in, out;
+        mu_assert("allocate input", !vmaf_picture_alloc(&in, VMAF_PIX_FMT_YUV420P, bpc, 5, 5));
+        mu_assert("allocate output", !vmaf_picture_alloc(&out, VMAF_PIX_FMT_YUV444P, bpc, 5, 5));
+
+        for (unsigned p = 1; p < 3; p++) {
+            for (unsigned y = 0; y < in.h[p]; y++) {
+                uint8_t *row = (uint8_t *)in.data[p] + y * in.stride[p];
+                for (unsigned x = 0; x < in.w[p]; x++) {
+                    const unsigned sample = 2 * y + x + 1;
+                    if (bpc == 8)
+                        row[x] = sample;
+                    else
+                        ((uint16_t *)row)[x] = sample;
+                }
+            }
+        }
+
+        if (bpc == 8)
+            scale_chroma_planes(&in, &out);
+        else
+            scale_chroma_planes_hbd(&in, &out);
+
+        for (unsigned p = 1; p < 3; p++) {
+            for (unsigned y = 0; y < out.h[p]; y++) {
+                const uint8_t *row = (uint8_t *)out.data[p] + y * out.stride[p];
+                for (unsigned x = 0; x < out.w[p]; x++) {
+                    const unsigned sample = bpc == 8 ? row[x] : ((const uint16_t *)row)[x];
+                    mu_assert("odd 4:2:0 edges should repeat the last chroma sample",
+                              sample == expected[y][x]);
+                }
+            }
+        }
+
+        vmaf_picture_unref(&out);
+        vmaf_picture_unref(&in);
+    }
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_ciede);
     mu_run_test(test_ciede2);
     mu_run_test(test_ciede3);
     mu_run_test(test_ciede4);
+    mu_run_test(test_chroma_420_odd_size);
     return NULL;
 }
