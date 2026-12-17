@@ -23,54 +23,30 @@
 
 #include "feature/integer_adm.h"
 
-void adm_dwt2_8_avx2(const uint8_t *src, const adm_dwt_band_t *dst,
-                     AdmBuffer *buf, int w, int h, int src_stride,
-                     int dst_stride);
+void adm_dwt2_8_avx2_row(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
+        int src_stride, int dst_stride, int i, int hvd_row, int col_in0, int col_in1);
 
-void adm_decouple_avx2(AdmBuffer *buf, int w, int h, int stride,
-                     double adm_enhn_gain_limit, int32_t* adm_div_lookup);
+void adm_decouple_avx2_row(AdmBuffer *buf, int src_row, int dst_row, int left, int right, int stride,
+                           double adm_enhn_gain_limit, int32_t *adm_div_lookup);
 
-void adm_decouple_s123_avx2(AdmBuffer *buf, int w, int h, int stride,
-                              double adm_enhn_gain_limit, int32_t* adm_div_lookup);
+void adm_decouple_s123_avx2_row(AdmBuffer *buf, int src_row, int dst_row, int left, int right, int stride,
+                                double adm_enhn_gain_limit, int32_t *adm_div_lookup);
 
-void adm_dwt2_s123_combined_avx2(const int32_t *i4_ref_scale, const int32_t *i4_curr_dis,
-                    AdmBuffer *buf, int w, int h, int ref_stride,
-                    int dis_stride, int dst_stride, int scale);
+void adm_dwt2_s123_combined_avx2_row(const int32_t *i4_ref_scale, const int32_t *i4_curr_dis, AdmBuffer *buf, int w, int h,
+        int ref_stride, int dis_stride, int dst_stride, int scale, int i, int hvd_row, int col_in0, int col_in1);
 
-float adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride,
-                    double adm_norm_view_dist, int adm_ref_display_height,
-                    int adm_csf_mode, double adm_csf_scale,
-                    double adm_csf_diag_scale, double adm_noise_weight,
-                    bool measure_aim);
+void adm_dwt_decouple_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, const AdmCsf *const csf[2], int n_vd,
+        float num[2], float aim[2]);
 
-float i4_adm_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int csf_a_stride, int scale,
-                       double adm_norm_view_dist, int adm_ref_display_height,
-                       int adm_csf_mode, double adm_csf_scale,
-                       double adm_csf_diag_scale, double adm_noise_weight,
-                       bool measure_aim);
+void i4_adm_dwt_decouple_cm_avx2(AdmBuffer *buf, int w, int h, int src_stride, int scale, const AdmCsf *const csf[2], int n_vd,
+        float num[2], float aim[2]);
 
-void adm_dwt2_16_avx2(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
-                        int src_stride, int dst_stride, int inp_size_bits);
+void adm_dwt2_16_avx2_row(const void *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h,
+        int src_stride, int dst_stride, int i, int hvd_row, int col_in0, int col_in1);
 
-float adm_csf_den_scale_avx2(const adm_dwt_band_t *src, int w, int h,
-                    int src_stride,
-                    double adm_norm_view_dist, int adm_ref_display_height,
-                    int adm_csf_mode, double adm_csf_scale,
-                    double adm_csf_diag_scale, double adm_noise_weight);
+void adm_csf_den_scale_avx2_row(const adm_dwt_band_t *src, int row, int left, int right, int src_stride, uint64_t out[3]);
 
-void adm_csf_avx2(AdmBuffer *buf, int w, int h, int stride,
-                    double adm_norm_view_dist, int adm_ref_display_height,
-                    int adm_csf_mode, double adm_csf_scale,
-                    double adm_csf_diag_scale, bool measure_aim);
+void adm_csf_den_s123_avx2_row(const i4_adm_dwt_band_t *src, int scale, int row, int left, int right, int src_stride,
+        uint32_t shift_cub, uint64_t out[3]);
 
-void i4_adm_csf_avx2(AdmBuffer *buf, int scale, int w, int h, int stride,
-                       double adm_norm_view_dist, int adm_ref_display_height,
-                       int adm_csf_mode, double adm_csf_scale,
-                       double adm_csf_diag_scale, bool measure_aim);
-
-float adm_csf_den_s123_avx2(const i4_adm_dwt_band_t *src, int scale, int w, int h,
-                              int src_stride,
-                              double adm_norm_view_dist, int adm_ref_display_height,
-                              int adm_csf_mode, double adm_csf_scale,
-                              double adm_csf_diag_scale, double adm_noise_weight);
 #endif /* X86_AVX2_ADM_H_ */
