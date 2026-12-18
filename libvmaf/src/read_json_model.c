@@ -710,15 +710,20 @@ static int model_collection_parse(json_stream *s, VmafModel **model,
                                   VmafModelConfig *cfg)
 {
     int err = -EINVAL;
+    VmafModel *first = NULL;
+    VmafModelCollection *mc = NULL;
+    char *name = NULL;
 
+    *model = NULL;
     *model_collection = NULL;
 
     if (json_next(s) != JSON_OBJECT)
         return -EINVAL;
 
     VmafModelConfig c = *cfg;
-    const char *name = c.name = vmaf_model_generate_name(cfg);
-    if (!c.name) return -ENOMEM;
+    name = (char *) vmaf_model_generate_name(cfg);
+    if (!name) return -ENOMEM;
+    c.name = name;
 
     const size_t cfg_name_sz = strlen(name) + 5 + 1;
     char *cfg_name = alloca(cfg_name_sz);
@@ -728,8 +733,10 @@ static int model_collection_parse(json_stream *s, VmafModel **model,
 
     unsigned i = 0;
     while (json_peek(s) != JSON_OBJECT_END && !json_get_error(s)) {
-        if (json_next(s) != JSON_STRING)
-            return -EINVAL;
+        if (json_next(s) != JSON_STRING) {
+            err = -EINVAL;
+            goto fail;
+        }
 
         const char *key = json_get_string(s, NULL);
         snprintf(generated_key, generated_key_sz, "%d", i);
@@ -737,21 +744,24 @@ static int model_collection_parse(json_stream *s, VmafModel **model,
         if (!strcmp(key, generated_key)) {
             VmafModel *m;
             err = vmaf_read_json_model(&m, &c, s);
-            if (err) return err;
+            if (err) goto fail;
 
             if (i == 0) {
-                *model = m;
+                first = m;
                 c.name = cfg_name;
             } else {
-                err = vmaf_model_collection_append(model_collection, m);
-                if (err) return err;
+                err = vmaf_model_collection_append(&mc, m);
+                if (err) {
+                    vmaf_model_destroy(m);
+                    goto fail;
+                }
             }
 
             const int n = snprintf((char*)c.name, cfg_name_sz, "%s_%04d",
                                    name, ++i);
             if (n < 0 || (size_t)n >= cfg_name_sz) {
-                free((char*)name);
-                return -EINVAL;
+                err = -EINVAL;
+                goto fail;
             }
             continue;
         }
@@ -759,8 +769,20 @@ static int model_collection_parse(json_stream *s, VmafModel **model,
         json_skip(s);
     }
 
-    free((char*)name);
-    if (!(*model_collection)) return -EINVAL;
+    if (json_get_error(s) || !first || !mc) {
+        err = -EINVAL;
+        goto fail;
+    }
+
+    free(name);
+    *model = first;
+    *model_collection = mc;
+    return 0;
+
+fail:
+    free(name);
+    vmaf_model_destroy(first);
+    vmaf_model_collection_destroy(mc);
     return err;
 }
 
