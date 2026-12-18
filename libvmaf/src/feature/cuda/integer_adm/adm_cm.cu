@@ -259,12 +259,12 @@ __device__ __forceinline__ void adm_cm_reduce_line_kernel(int h, int w, int scal
     const int b_off = off + line * buffer_stride;
 
     uint32_t shift_cub = __float2uint_ru(__log2f(w));
-    uint32_t add_shift_cub = 1 << (shift_cub - 1);
+    uint32_t add_shift_cub = shift_cub ? 1u << (shift_cub - 1) : 0;
     int32_t shift_sq = 30;
     int32_t add_shift_sq = 536870912; // 2^29
     if (scale == 0) {
         shift_cub = __float2uint_ru(__log2f(w) - fixed_shift[band]);
-        add_shift_cub = 1 << (shift_cub - 1);
+        add_shift_cub = shift_cub ? 1u << (shift_cub - 1) : 0;
         shift_sq = shift_xsq[band];
         add_shift_sq = add_shift_xsq[band];
     }

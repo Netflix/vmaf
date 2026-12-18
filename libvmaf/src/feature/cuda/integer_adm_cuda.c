@@ -491,7 +491,8 @@ void adm_cm_device(AdmStateCuda *s, AdmBufferCuda *buf, int w, int h, int src_st
             ws.shift_sq[band] = 30;
             ws.add_shift_sq[band] = (1 << (ws.shift_sq[band]-1));
         }
-        ws.add_shift_cub[band] = 1 << (ws.shift_cub[band] - 1);
+        ws.add_shift_cub[band] = ws.shift_cub[band] ?
+            1u << (ws.shift_cub[band] - 1) : 0;
     }
 
     // precompute global shift
