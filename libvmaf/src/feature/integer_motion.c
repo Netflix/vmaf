@@ -28,7 +28,10 @@
 #include "feature_extractor.h"
 #include "feature_name.h"
 #include "integer_motion.h"
+#include "log.h"
 #include "motion_blend_tools.h"
+
+#define MOTION_MIN_DIMENSION 3
 
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 
@@ -256,6 +259,13 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 {
     (void) pix_fmt;
     MotionState *s = fex->priv;
+
+    if (w < MOTION_MIN_DIMENSION || h < MOTION_MIN_DIMENSION) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "motion: input resolution %ux%u is too small, the minimum is %ux%u\n",
+                 w, h, MOTION_MIN_DIMENSION, MOTION_MIN_DIMENSION);
+        return -EINVAL;
+    }
 
     s->w = w;
     s->h = h;
