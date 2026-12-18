@@ -420,11 +420,18 @@ int vmaf_use_feature(VmafContext *vmaf, const char *feature_name,
 
     VmafFeatureExtractorContext *fex_ctx;
     err = vmaf_feature_extractor_context_create(&fex_ctx, fex, d);
+    if (err) {
+        vmaf_dictionary_free(&d);
+        return err;
+    }
 #ifdef HAVE_CUDA
     err |= set_fex_cuda_state(fex_ctx, vmaf);
 #endif
     err |= set_fex_framesync(fex_ctx, vmaf);
-    if (err) return err;
+    if (err) {
+        vmaf_feature_extractor_context_destroy(fex_ctx);
+        return err;
+    }
 
     RegisteredFeatureExtractors *rfe = &(vmaf->registered_feature_extractors);
     err = feature_extractor_vector_append(rfe, fex_ctx, 0);
@@ -472,11 +479,18 @@ int vmaf_use_features_from_model(VmafContext *vmaf, VmafModel *model)
             if (err) return err;
         }
         err = vmaf_feature_extractor_context_create(&fex_ctx, fex, d);
+        if (err) {
+            vmaf_dictionary_free(&d);
+            return err;
+        }
 #ifdef HAVE_CUDA
         err |= set_fex_cuda_state(fex_ctx, vmaf);
 #endif
         err |= set_fex_framesync(fex_ctx, vmaf);
-        if (err) return err;
+        if (err) {
+            vmaf_feature_extractor_context_destroy(fex_ctx);
+            return err;
+        }
         err = feature_extractor_vector_append(rfe, fex_ctx, 0);
         if (err) {
             err |= vmaf_feature_extractor_context_destroy(fex_ctx);
@@ -552,7 +566,7 @@ static void threaded_extract_batch_func(void *e, void **thread_data)
             }
             int err = vmaf_feature_extractor_context_create(&td->fex_ctx[i],
                                                              fex, d);
-            if (err) { f->err = err; break; }
+            if (err) { vmaf_dictionary_free(&d); f->err = err; break; }
         }
 
         if (fex->flags & VMAF_FEATURE_EXTRACTOR_PREV_REF) {
