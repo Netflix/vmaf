@@ -41,6 +41,8 @@ typedef void (*y4m_convert_func)(y4m_input *_y4m,
 # define OC_EXTERN
 #endif
 
+#define Y4M_MAX_DIMENSION 16384
+
 #define OC_MINI(_a,_b)      ((_a)>(_b)?(_b):(_a))
 #define OC_MAXI(_a,_b)      ((_a)<(_b)?(_b):(_a))
 #define OC_CLAMPI(_a,_b,_c) (OC_MAXI(_a,OC_MINI(_b,_c)))
@@ -97,10 +99,12 @@ static int y4m_parse_tags(y4m_input *_y4m,char *_tags){
     switch(p[0]){
       case 'W':{
         if(sscanf(p+1,"%d",&_y4m->pic_w)!=1)return -1;
+        if(_y4m->pic_w<1||_y4m->pic_w>Y4M_MAX_DIMENSION)return -1;
         got_w=1;
       }break;
       case 'H':{
         if(sscanf(p+1,"%d",&_y4m->pic_h)!=1)return -1;
+        if(_y4m->pic_h<1||_y4m->pic_h>Y4M_MAX_DIMENSION)return -1;
         got_h=1;
       }break;
       case 'F':{
