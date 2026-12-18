@@ -52,7 +52,7 @@ static inline uint16_t get_best15_from32(uint32_t temp, int *x)
 #define ADM_CM_ACCUM_ROUND(x, thr, shift_xsub, x_sq, add_shift_xsq, shift_xsq, val, \
                            add_shift_xcub, shift_xcub, accum_inner) \
 { \
-    x = abs(x) - ((int32_t)(thr) << shift_xsub); \
+    x = abs(x) - (int32_t)((uint32_t)(thr) << shift_xsub); \
     x = x < 0 ? 0 : x; \
     x_sq = (int32_t)((((int64_t)x * x) + add_shift_xsq) >> shift_xsq); \
     val = (((int64_t)x_sq * x) + add_shift_xcub) >> shift_xcub; \

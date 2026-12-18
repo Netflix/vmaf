@@ -52,6 +52,8 @@ SOFTWARE.
 #include "mem.h"
 #include "opt.h"
 
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+
 typedef struct CiedeState {
     VmafPicture ref;
     VmafPicture dist;
@@ -60,36 +62,40 @@ typedef struct CiedeState {
 
 static void scale_chroma_planes_hbd(VmafPicture *in, VmafPicture *out)
 {
-    const int ss_hor = in->pix_fmt != VMAF_PIX_FMT_YUV444P;
-    const int ss_ver = in->pix_fmt == VMAF_PIX_FMT_YUV420P;
+    const unsigned ss_x = in->pix_fmt != VMAF_PIX_FMT_YUV444P;
+    const unsigned ss_y = in->pix_fmt == VMAF_PIX_FMT_YUV420P;
 
     for (unsigned p = 0; p < 3; p++) {
-        uint16_t *in_buf = in->data[p];
-        uint16_t *out_buf = out->data[p];
+        const unsigned sx = p ? ss_x : 0;
+        const unsigned sy = p ? ss_y : 0;
+        const unsigned max_x = in->w[p] - 1;
+        const unsigned max_y = in->h[p] - 1;
         for (unsigned i = 0; i < out->h[p]; i++) {
-            for (unsigned j = 0; j < out->w[p]; j++) {
-                out_buf[j] = in_buf[(j / ((p && ss_ver) ? 2 : 1))];
-            }
-            in_buf += (((p && ss_hor) ? i % 2 : 1) * in->stride[p]) / 2;
-            out_buf += out->stride[p] / 2;
+            const uint16_t *in_row = (const uint16_t *)((const uint8_t *)in->data[p] +
+                                MIN(i >> sy, max_y) * in->stride[p]);
+            uint16_t *out_row = (uint16_t *)((uint8_t *)out->data[p] + i * out->stride[p]);
+            for (unsigned j = 0; j < out->w[p]; j++)
+                out_row[j] = in_row[MIN(j >> sx, max_x)];
         }
     }
 }
 
 static void scale_chroma_planes(VmafPicture *in, VmafPicture *out)
 {
-    const int ss_hor = in->pix_fmt != VMAF_PIX_FMT_YUV444P;
-    const int ss_ver = in->pix_fmt == VMAF_PIX_FMT_YUV420P;
+    const unsigned ss_x = in->pix_fmt != VMAF_PIX_FMT_YUV444P;
+    const unsigned ss_y = in->pix_fmt == VMAF_PIX_FMT_YUV420P;
 
     for (unsigned p = 0; p < 3; p++) {
-        uint8_t *in_buf = in->data[p];
-        uint8_t *out_buf = out->data[p];
+        const unsigned sx = p ? ss_x : 0;
+        const unsigned sy = p ? ss_y : 0;
+        const unsigned max_x = in->w[p] - 1;
+        const unsigned max_y = in->h[p] - 1;
         for (unsigned i = 0; i < out->h[p]; i++) {
-            for (unsigned j = 0; j < out->w[p]; j++) {
-                out_buf[j] = in_buf[(j / ((p && ss_ver) ? 2 : 1))];
-            }
-            in_buf += ((p && ss_hor) ? i % 2 : 1) * in->stride[p];
-            out_buf += out->stride[p];
+            const uint8_t *in_row = (const uint8_t *)((const uint8_t *)in->data[p] +
+                                MIN(i >> sy, max_y) * in->stride[p]);
+            uint8_t *out_row = (uint8_t *)((uint8_t *)out->data[p] + i * out->stride[p]);
+            for (unsigned j = 0; j < out->w[p]; j++)
+                out_row[j] = in_row[MIN(j >> sx, max_x)];
         }
     }
 }
@@ -105,6 +111,9 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 
     if (pix_fmt == VMAF_PIX_FMT_YUV444P)
         return 0;
+
+    if (w < 2 || (pix_fmt == VMAF_PIX_FMT_YUV420P && h < 2))
+        return -EINVAL;
 
     switch (bpc) {
     case 8:

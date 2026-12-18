@@ -844,7 +844,7 @@ static char *test_weight_scores_per_scale()
 static char *test_adjust_window_size()
 {
     bool cambi_high_res_speedup = false;
-    uint16_t window_size = 63;
+    int window_size = 63;
     adjust_window_size(&window_size, 3840, 2160, cambi_high_res_speedup);
     mu_assert("adjusted window size for input=(3840, 2160), ws=63", window_size==63);
 

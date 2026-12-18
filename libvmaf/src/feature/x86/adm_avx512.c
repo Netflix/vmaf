@@ -1895,10 +1895,10 @@ void adm_dwt2_16_avx512_row(const void *src_void, const adm_dwt_band_t *dst, Adm
     int16_t *const dst_h_row = dst->band_h + hvd_row * dst_stride;
     int16_t *const dst_d_row = dst->band_d + hvd_row * dst_stride;
 
-    __m512i f01_lo = _mm512_set1_epi32(filter_lo[0] + (uint32_t)(filter_lo[1] << 16) /* + (1 << 16) */);
-    __m512i f23_lo = _mm512_set1_epi32(filter_lo[2] + (uint32_t)(filter_lo[3] << 16) /* + (1 << 16) */);
-    __m512i f01_hi = _mm512_set1_epi32(filter_hi[0] + (uint32_t)(filter_hi[1] << 16) + (1 << 16));
-    __m512i f23_hi = _mm512_set1_epi32(filter_hi[2] + (uint32_t)(filter_hi[3] << 16) /*+ (1 << 16)*/);
+    __m512i f01_lo = _mm512_set1_epi32(filter_lo[0] + (uint32_t)(filter_lo[1] * 65536) /* + (1 << 16) */);
+    __m512i f23_lo = _mm512_set1_epi32(filter_lo[2] + (uint32_t)(filter_lo[3] * 65536) /* + (1 << 16) */);
+    __m512i f01_hi = _mm512_set1_epi32(filter_hi[0] + (uint32_t)(filter_hi[1] * 65536) + (1 << 16));
+    __m512i f23_hi = _mm512_set1_epi32(filter_hi[2] + (uint32_t)(filter_hi[3] * 65536) /*+ (1 << 16)*/);
 
     const __m512i f01_lo_v = _mm512_set1_epi32((int32_t)(((uint32_t)(uint16_t)filter_lo[1] << 16) | (uint16_t)filter_lo[0]));
     const __m512i f23_lo_v = _mm512_set1_epi32((int32_t)(((uint32_t)(uint16_t)filter_lo[3] << 16) | (uint16_t)filter_lo[2]));

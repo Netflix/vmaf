@@ -26,6 +26,8 @@
 #include "integer_adm.h"
 #include "log.h"
 
+#define ADM_MIN_DIMENSION 17
+
 #if ARCH_X86
 #include "x86/adm_avx2.h"
 #if HAVE_AVX512
@@ -1511,6 +1513,13 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 {
     AdmState *s = fex->priv;
     (void) pix_fmt;
+
+    if (w < ADM_MIN_DIMENSION || h < ADM_MIN_DIMENSION) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "adm: input resolution %ux%u is too small, the minimum is %ux%u\n",
+                 w, h, ADM_MIN_DIMENSION, ADM_MIN_DIMENSION);
+        return -EINVAL;
+    }
 
     // current implementation is limited by the 16-bit data pipeline, thus
     // cannot handle an angular frequency smaller than 1080p * 3H

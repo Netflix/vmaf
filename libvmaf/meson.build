@@ -18,6 +18,11 @@ libvmaf_src_root = meson.current_source_dir()
 cc = meson.get_compiler('c')
 libvmaf_inc = include_directories(['include'])
 
+if get_option('fuzzing_engine') == 'libfuzzer'
+    add_project_arguments('-fsanitize=fuzzer-no-link', language: ['c', 'cpp'])
+    add_project_link_arguments('-fsanitize=fuzzer-no-link', language: ['c', 'cpp'])
+endif
+
 # Arguments in test_args will be used even on feature tests
 test_args = []
 if host_machine.system() == 'linux' or host_machine.system() == 'windows' or host_machine.system() == 'cygwin'
@@ -179,3 +184,4 @@ subdir('src')
 subdir('tools')
 subdir('doc')
 subdir('test')
+subdir('fuzz')
