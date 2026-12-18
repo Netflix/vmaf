@@ -55,7 +55,7 @@ typedef struct VmafFeatureCollector {
     VmafCallbackList *metadata;
     VmafPredictModel *models;
     unsigned cnt, capacity;
-    struct { clock_t begin, end; } timer;
+    struct { clock_t begin, end; bool started; } timer;
     pthread_mutex_t lock;
 } VmafFeatureCollector;
 
