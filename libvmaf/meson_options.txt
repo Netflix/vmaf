@@ -64,3 +64,9 @@ option('enable_zimg',
     value: false,
     description: 'Enable zimg-based picture colorspace conversion ' +
                  '(requires zimg to be installed, e.g. via pkg-config)')
+
+option('fuzzing_engine',
+    type: 'combo',
+    choices: ['none', 'libfuzzer'],
+    value: 'none',
+    description: 'Build the fuzz harnesses with libFuzzer (requires clang)')
