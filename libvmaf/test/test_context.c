@@ -18,6 +18,7 @@
 
 #include "test.h"
 #include "libvmaf/libvmaf.h"
+#include "libvmaf/picture.h"
 
 static char *test_context_init_and_close()
 {
@@ -70,9 +71,35 @@ static char *test_get_feature_score()
     return NULL;
 }
 
+static char *test_vif_rejects_small_pictures()
+{
+    VmafContext *vmaf;
+    VmafConfiguration cfg = { .log_level = VMAF_LOG_LEVEL_NONE };
+    int err = vmaf_init(&vmaf, cfg);
+    mu_assert("problem during vmaf_init", !err);
+    err = vmaf_use_feature(vmaf, "vif", NULL);
+    mu_assert("problem during vmaf_use_feature", !err);
+
+    VmafPicture ref, dist;
+    err = vmaf_picture_alloc(&ref, VMAF_PIX_FMT_YUV420P, 8, 4, 4);
+    mu_assert("problem during vmaf_picture_alloc", !err);
+    err = vmaf_picture_alloc(&dist, VMAF_PIX_FMT_YUV420P, 8, 4, 4);
+    mu_assert("problem during vmaf_picture_alloc", !err);
+
+    err = vmaf_read_pictures(vmaf, &ref, &dist, 0);
+    mu_assert("vmaf_read_pictures should fail for a picture that is too small for vif", err);
+    vmaf_picture_unref(&ref);
+    vmaf_picture_unref(&dist);
+
+    err = vmaf_close(vmaf);
+    mu_assert("problem during vmaf_close", !err);
+    return NULL;
+}
+
 char *run_tests()
 {
     mu_run_test(test_context_init_and_close);
     mu_run_test(test_get_feature_score);
+    mu_run_test(test_vif_rejects_small_pictures);
     return NULL;
 }

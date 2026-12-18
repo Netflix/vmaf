@@ -33,6 +33,8 @@
 #include "picture.h"
 #include "integer_vif.h"
 
+#define VIF_MIN_DIMENSION 8
+
 #if ARCH_X86
 #include "x86/vif_avx2.h"
 #if HAVE_AVX512
@@ -665,6 +667,13 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
         s->vif_statistic_16 = vif_statistic_16_neon;
     }
 #endif
+
+    if (w < VIF_MIN_DIMENSION || h < VIF_MIN_DIMENSION) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "vif: input resolution %ux%u is too small, the minimum is %ux%u\n",
+                 w, h, VIF_MIN_DIMENSION, VIF_MIN_DIMENSION);
+        return -EINVAL;
+    }
 
     log_generate(s->public.log2_table);
 
