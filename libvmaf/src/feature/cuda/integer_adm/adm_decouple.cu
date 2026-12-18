@@ -66,10 +66,13 @@ __global__ void adm_decouple_kernel(AdmBufferCuda buf, int top, int bottom,
         o_mag_sq = (int32_t)oh * oh + (int32_t)ov * ov;
         t_mag_sq = (int32_t)th * th + (int32_t)tv * tv;
 
+        const double inv_4096 = 1.0 / 4096.0;
+        const double ot_dp_d = (float)ot_dp * inv_4096;
         int angle_flag =
-            (ot_dp >= 0) &&
-            double(int64_t(ot_dp) * ot_dp) >=
-            double(int64_t(o_mag_sq) * t_mag_sq) * cos_1deg_sq;
+            (ot_dp_d >= 0.0f) &&
+            (ot_dp_d * ot_dp_d >=
+             cos_1deg_sq * ((float)o_mag_sq * inv_4096) *
+                 ((float)t_mag_sq * inv_4096));
 
         int32_t tmp_kh =
             (oh == 0)
