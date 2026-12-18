@@ -3077,30 +3077,42 @@ private:
 				exceptAssert(model_source.get(param.coef0), "Failed to read coef0.");
 			} else if(buffer == "nr_class") {
 				exceptAssert(model_source.get(model->nr_class), "Failed to read nr_class.");
+				exceptAssert(model->nr_class >= 2 && model->nr_class <= 65536, "Invalid nr_class.");
 				nr_class_permutations = model->nr_class * (model->nr_class - 1) / 2;
 			} else if(buffer == "total_sv") {
 				exceptAssert(model_source.get(model->l), "Failed to read total_sv.");
+				exceptAssert(model->l >= 0 && model->l <= (1 << 24), "Invalid total_sv.");
 			} else if(buffer == "rho") {
+				exceptAssert(model->nr_class >= 2, "Missing nr_class.");
+				free(model->rho);
 				model->rho = Malloc(double, nr_class_permutations);
 				exceptAssert(
 					model_source.get_array(model->rho, nr_class_permutations),
 					"Failed to read rho");
 			} else if(buffer == "label") {
+				exceptAssert(model->nr_class >= 2, "Missing nr_class.");
+				free(model->label);
 				model->label = Malloc(int, model->nr_class);
 				exceptAssert(
 					model_source.get_array(model->label, model->nr_class),
 					"Failed to read label");
 			} else if(buffer == "probA") {
+				exceptAssert(model->nr_class >= 2, "Missing nr_class.");
+				free(model->probA);
 				model->probA = Malloc(double, nr_class_permutations);
 				exceptAssert(
 					model_source.get_array(model->probA, nr_class_permutations),
 					"Failed to read probA");
 			} else if(buffer == "probB") {
+				exceptAssert(model->nr_class >= 2, "Missing nr_class.");
+				free(model->probB);
 				model->probB = Malloc(double, nr_class_permutations);
 				exceptAssert(
 					model_source.get_array(model->probB, nr_class_permutations),
 					"Failed to read probB");
 			} else if(buffer == "nr_sv") {
+				exceptAssert(model->nr_class >= 2, "Missing nr_class.");
+				free(model->nSV);
 				model->nSV = Malloc(int, model->nr_class);
 				exceptAssert(
 					model_source.get_array(model->nSV, model->nr_class),
@@ -3111,6 +3123,7 @@ private:
 		}
 	}
 	void parse_support_vectors() {
+		exceptAssert(model->nr_class >= 2, "Missing nr_class.");
 		// prepare sv coefficient structure
 		model->sv_coef = Malloc(double *, model->nr_class - 1);
 		for(int i = 0; i < model->nr_class - 1; ++i) {
@@ -3131,6 +3144,7 @@ private:
 
 			// parse SVs
 			while(line.good() && line >> node_buffer.index) {
+				exceptAssert(node_buffer.index >= 0, "Invalid support vector index");
 				exceptAssert(line.ignore(1,':') && line >> node_buffer.value, "Failed to read support vector");
 				sv_buffer.push_back(node_buffer);
 			}
@@ -3144,6 +3158,7 @@ private:
 		// by a pointer-array
 
 		// create memory plane that stores the support vectors
+		if(sv_buffer.empty()) return;
 		svm_node* support_vectors = Malloc(svm_node, sv_buffer.size());
 		memcpy(support_vectors, sv_buffer.data(), sizeof(svm_node) * sv_buffer.size());
 		// create and populate the pointer array, that points into the memory plane
