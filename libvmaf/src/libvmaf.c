@@ -1024,7 +1024,6 @@ int vmaf_read_pictures(VmafContext *vmaf, VmafPicture *ref, VmafPicture *dist,
     int err = convert_pictures(vmaf, ref, dist);
     if (err) return err;
 
-    vmaf->pic_cnt++;
     err = validate_pic_params(vmaf, ref, dist);
     if (err) return err;
 
@@ -1094,8 +1093,11 @@ int vmaf_read_pictures(VmafContext *vmaf, VmafPicture *ref, VmafPicture *dist,
 
     //multithreading for GPU does not yield performance benefits
     //disabled for now
-    if (vmaf->thread_pool){
-        return threaded_read_pictures_batch(vmaf, ref, dist, index);
+    if (vmaf->thread_pool) {
+        err = threaded_read_pictures_batch(vmaf, ref, dist, index);
+        if (!err)
+            vmaf->pic_cnt++;
+        return err;
     }
 
     if (vmaf->prev_prev_ref.ref)
@@ -1132,6 +1134,9 @@ int vmaf_read_pictures(VmafContext *vmaf, VmafPicture *ref, VmafPicture *dist,
     err |= vmaf_picture_unref(ref);
     err |= vmaf_picture_unref(dist);
 #endif
+
+    if (!err)
+        vmaf->pic_cnt++;
 
     return err;
 }
