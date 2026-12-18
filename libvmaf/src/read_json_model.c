@@ -176,6 +176,9 @@ static int parse_feature_names(json_stream *s, VmafModel *model)
 {
     int err = 0;
 
+    if (model->n_features)
+        return -EINVAL;
+
     unsigned i = 0;
     while (json_peek(s) != JSON_ARRAY_END && !json_get_error(s)) {
         if (json_next(s) != JSON_STRING)
@@ -282,6 +285,8 @@ static int parse_score_transform(json_stream *s, VmafModel *model)
 
 static int parse_libsvm_model(json_stream *s, VmafModel *model)
 {
+    if (model->svm) return -EINVAL;
+
     size_t sz;
     const char *libsvm_model = json_get_string(s, &sz);
     model->svm = svm_parse_model_from_buffer(libsvm_model, sz);
