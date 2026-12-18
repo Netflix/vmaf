@@ -27,11 +27,13 @@
 #include "mem.h"
 
 #include "vif.h"
+#include "log.h"
 #include "vif_options.h"
 #include "vif_tools.h"
 #include "picture_copy.h"
 
 /* Default minimum value allowed for the feature */
+#define FLOAT_VIF_MIN_DIMENSION 16
 #define DEFAULT_VIF_MIN_VAL (0.0)
 #define MAX(x, y) ((x) > (y) ? (x) : (y))
 
@@ -174,6 +176,13 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     (void)bpc;
 
     VifState *s = fex->priv;
+
+    if (w < FLOAT_VIF_MIN_DIMENSION || h < FLOAT_VIF_MIN_DIMENSION) {
+        vmaf_log(VMAF_LOG_LEVEL_ERROR,
+                 "float_vif: input resolution %ux%u is too small, the minimum is %ux%u\n",
+                 w, h, FLOAT_VIF_MIN_DIMENSION, FLOAT_VIF_MIN_DIMENSION);
+        return -EINVAL;
+    }
 
     enum vif_scaling_method scaling_method;
     if (vif_get_scaling_method(s->vif_prescale_method, &scaling_method)) {

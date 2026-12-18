@@ -103,15 +103,16 @@ int compute_vif(const float *ref, const float *dis, int w, int h, int ref_stride
 
 	// Code optimized to save on multiple buffer copies
 	// hence the reduction in the number of buffers required from 15 to 10 
-#define VIF_BUF_CNT 10	
-	if (SIZE_MAX / buf_sz_one < VIF_BUF_CNT)
+#define VIF_BUF_CNT 10
+#define VIF_BUF_PAD 128
+	if ((SIZE_MAX - VIF_BUF_PAD) / buf_sz_one < VIF_BUF_CNT)
 	{
 		printf("error: SIZE_MAX / buf_sz_one < VIF_BUF_CNT, buf_sz_one = %zu.\n", buf_sz_one);
 		fflush(stdout);
 		goto fail_or_end;
 	}
 
-	if (!(data_buf = aligned_malloc(buf_sz_one * VIF_BUF_CNT, MAX_ALIGN)))
+	if (!(data_buf = aligned_malloc(buf_sz_one * VIF_BUF_CNT + VIF_BUF_PAD, MAX_ALIGN)))
 	{
 		printf("error: aligned_malloc failed for data_buf.\n");
 		fflush(stdout);
