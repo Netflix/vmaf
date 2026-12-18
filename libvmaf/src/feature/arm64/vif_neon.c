@@ -714,8 +714,8 @@ void vif_statistic_8_neon(struct VifPublicState *s, float *num, float *den, unsi
             vst1q_s32(xx,       sigma1_sq_vec_l);
             vst1q_s32(xx + 4,   sigma1_sq_vec_h);
 
-            vst1q_s32(yy,       sigma2_sq_vec_l);
-            vst1q_s32(yy + 4,   sigma2_sq_vec_h);
+            vst1q_s32(yy,       vmaxq_s32(vdupq_n_s32(0),sigma2_sq_vec_l));
+            vst1q_s32(yy + 4,   vmaxq_s32(vdupq_n_s32(0),sigma2_sq_vec_h));
 
             vst1q_s32(xy,       sigma12_vec_l);
             vst1q_s32(xy + 4,   sigma12_vec_h);
