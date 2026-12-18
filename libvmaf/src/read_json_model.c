@@ -650,24 +650,34 @@ static int model_parse(json_stream *s, VmafModel *model,
 static int vmaf_read_json_model(VmafModel **model, VmafModelConfig *cfg,
                                 json_stream *s)
 {
-    VmafModel *const m = *model = malloc(sizeof(*m));
+    VmafModel *const m = malloc(sizeof(*m));
+    *model = NULL;
     if (!m) return -ENOMEM;
     memset(m, 0, sizeof(*m));
 
+    int err = -ENOMEM;
     const size_t model_sz = sizeof(*m->feature) * MAX_FEATURE_COUNT;
     m->feature = malloc(model_sz);
-    if (!m->feature) return -ENOMEM;
+    if (!m->feature) goto fail;
     memset(m->feature, 0, model_sz);
 
     m->name = vmaf_model_generate_name(cfg);
-    if (!m->name) return -ENOMEM;
+    if (!m->name) goto fail;
 
     const size_t knots_sz = sizeof(VmafPoint) * MAX_KNOT_COUNT;
     m->score_transform.knots.list = malloc(knots_sz);
-    if (!m->score_transform.knots.list) return -ENOMEM;
+    if (!m->score_transform.knots.list) goto fail;
     memset(m->score_transform.knots.list, 0, knots_sz);
 
-    return model_parse(s, m, cfg->flags);
+    err = model_parse(s, m, cfg->flags);
+    if (err) goto fail;
+
+    *model = m;
+    return 0;
+
+fail:
+    vmaf_model_destroy(m);
+    return err;
 }
 
 int vmaf_read_json_model_from_buffer(VmafModel **model, VmafModelConfig *cfg,
