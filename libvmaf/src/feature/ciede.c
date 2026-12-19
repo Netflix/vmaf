@@ -64,15 +64,21 @@ static void scale_chroma_planes_hbd(VmafPicture *in, VmafPicture *out)
     const int ss_ver = in->pix_fmt == VMAF_PIX_FMT_YUV420P;
 
     for (unsigned p = 0; p < 3; p++) {
+        const unsigned w = p && ss_ver ? 2 * in->w[p] : out->w[p];
+        const unsigned h = p && ss_ver ? 2 * in->h[p] : out->h[p];
         uint16_t *in_buf = in->data[p];
         uint16_t *out_buf = out->data[p];
-        for (unsigned i = 0; i < out->h[p]; i++) {
-            for (unsigned j = 0; j < out->w[p]; j++) {
+        for (unsigned i = 0; i < h; i++) {
+            for (unsigned j = 0; j < w; j++) {
                 out_buf[j] = in_buf[(j / ((p && ss_ver) ? 2 : 1))];
             }
+            if (w < out->w[p])
+                out_buf[w] = out_buf[w - 1];
             in_buf += (((p && ss_hor) ? i % 2 : 1) * in->stride[p]) / 2;
             out_buf += out->stride[p] / 2;
         }
+        if (h < out->h[p])
+            memcpy(out_buf, out_buf - out->stride[p] / 2, out->w[p] * sizeof(*out_buf));
     }
 }
 
@@ -82,15 +88,21 @@ static void scale_chroma_planes(VmafPicture *in, VmafPicture *out)
     const int ss_ver = in->pix_fmt == VMAF_PIX_FMT_YUV420P;
 
     for (unsigned p = 0; p < 3; p++) {
+        const unsigned w = p && ss_ver ? 2 * in->w[p] : out->w[p];
+        const unsigned h = p && ss_ver ? 2 * in->h[p] : out->h[p];
         uint8_t *in_buf = in->data[p];
         uint8_t *out_buf = out->data[p];
-        for (unsigned i = 0; i < out->h[p]; i++) {
-            for (unsigned j = 0; j < out->w[p]; j++) {
+        for (unsigned i = 0; i < h; i++) {
+            for (unsigned j = 0; j < w; j++) {
                 out_buf[j] = in_buf[(j / ((p && ss_ver) ? 2 : 1))];
             }
+            if (w < out->w[p])
+                out_buf[w] = out_buf[w - 1];
             in_buf += ((p && ss_hor) ? i % 2 : 1) * in->stride[p];
             out_buf += out->stride[p];
         }
+        if (h < out->h[p])
+            memcpy(out_buf, out_buf - out->stride[p], out->w[p] * sizeof(*out_buf));
     }
 }
 
@@ -105,6 +117,9 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
 
     if (pix_fmt == VMAF_PIX_FMT_YUV444P)
         return 0;
+
+    if (pix_fmt == VMAF_PIX_FMT_YUV420P && (w < 2 || h < 2))
+        return -EINVAL;
 
     switch (bpc) {
     case 8:
