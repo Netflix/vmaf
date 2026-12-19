@@ -52,7 +52,12 @@ class ListStats(object):
         :param decay:
         :return:
         """
-        x = np.asarray(my_list)
+        x = np.asarray(my_list, dtype=float)
+        if len(x) == 0:
+            return x
+        # A window longer than the input has no complete window to average
+        # over, so shrink it to the input length.
+        n = min(n, len(x))
         if type == 'simple':
             weights = np.ones(n)
         elif type == 'exponential':
@@ -63,7 +68,9 @@ class ListStats(object):
         weights /= weights.sum()
 
         a = np.convolve(x, weights, mode='full')[:len(x)]
-        a[:n] = a[n]
+        # Fill the warm-up region with the first stable value. When the input
+        # has exactly n elements there is no a[n], so use the last one.
+        a[:n] = a[min(n, len(a) - 1)]
         return a
 
     @staticmethod

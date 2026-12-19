@@ -1,9 +1,12 @@
 import unittest
 
+import numpy as np
+
 from test.testutil import set_default_576_324_videos_for_testing
 from vmaf.config import VmafConfig
 from vmaf.core.quality_runner import PsnrQualityRunner
 from vmaf.tools.misc import MyTestCase, QualityRunnerTestMixin, import_python_file
+from vmaf.tools.stats import ListStats
 
 
 class QualityRunnerTestMixinTest(MyTestCase, QualityRunnerTestMixin):
@@ -82,3 +85,27 @@ class MiscTest(unittest.TestCase):
         self.assertEqual(ds.quality_width, 960)
         self.assertEqual(ds.quality_height, 540)
 
+
+
+class ListStatsMovingAverageTest(unittest.TestCase):
+
+    def test_moving_average_long_input_unchanged(self):
+        # existing behavior for inputs longer than the window is preserved
+        out = ListStats.moving_average([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 3, type='simple')
+        np.testing.assert_allclose(out, [3.0, 3.0, 3.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+
+    def test_moving_average_input_same_length_as_window(self):
+        # used to raise IndexError: index 3 is out of bounds for axis 0 with size 3
+        out = ListStats.moving_average([1, 2, 3], 3, type='simple')
+        np.testing.assert_allclose(out, [2.0, 2.0, 2.0])
+
+    def test_moving_average_input_shorter_than_window(self):
+        # window shrinks to the input length: simple average of [4, 8] is 6
+        out = ListStats.moving_average([4.0, 8.0], 5, type='simple')
+        np.testing.assert_allclose(out, [6.0, 6.0])
+        out = ListStats.moving_average([5.0], 2)
+        np.testing.assert_allclose(out, [5.0])
+
+    def test_moving_average_empty_input(self):
+        out = ListStats.moving_average([], 2)
+        self.assertEqual(len(out), 0)
