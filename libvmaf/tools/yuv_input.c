@@ -26,10 +26,8 @@ typedef struct yuv_input {
 } yuv_input;
 
 
-static yuv_input *yuv_input_open(FILE *_fin,
-                                 unsigned width, unsigned height,
-                                 enum VmafPixelFormat pix_fmt,
-                                 unsigned bitdepth)
+static void *yuv_input_open(FILE *_fin, unsigned width, unsigned height,
+                            int pix_fmt, unsigned bitdepth)
 {
     yuv_input *yuv = malloc(sizeof(*yuv));
     if (!yuv) {
@@ -40,7 +38,7 @@ static yuv_input *yuv_input_open(FILE *_fin,
     yuv->fin = _fin;
     yuv->width = width;
     yuv->height = height;
-    yuv->pix_fmt = pix_fmt;
+    yuv->pix_fmt = (enum VmafPixelFormat)pix_fmt;
     yuv->bitdepth = bitdepth;
     bool hbd = yuv->bitdepth > 8;
 
@@ -91,8 +89,9 @@ static int pix_fmt_map(enum VmafPixelFormat pix_fmt)
     }
 }
 
-static void yuv_input_get_info(yuv_input *_yuv, video_input_info *_info)
+static void yuv_input_get_info(void *_ctx, video_input_info *_info)
 {
+    yuv_input *_yuv = _ctx;
     memset(_info, 0, sizeof(*_info));
     _info->frame_w = _info->pic_w = _yuv->width;
     _info->frame_h = _info->pic_h = _yuv->height;
@@ -100,9 +99,10 @@ static void yuv_input_get_info(yuv_input *_yuv, video_input_info *_info)
     _info->depth = _yuv->bitdepth;
 }
 
-static int yuv_input_fetch_frame(yuv_input *yuv, FILE *fin,
+static int yuv_input_fetch_frame(void *_ctx, FILE *fin,
                                  video_input_ycbcr _ycbcr, char _tag[5])
 {
+    yuv_input *yuv = _ctx;
     size_t bytes_read = fread(yuv->dst_buf, 1, yuv->dst_buf_sz, fin); 
     if (bytes_read == 0) return 0;
     if (bytes_read != yuv->dst_buf_sz) {
@@ -136,12 +136,13 @@ static int yuv_input_fetch_frame(yuv_input *yuv, FILE *fin,
     return 1;
 }
 
-static void yuv_input_close(yuv_input *_yuv){
+static void yuv_input_close(void *_ctx){
+  yuv_input *_yuv = _ctx;
   free(_yuv->dst_buf);
 }
 
-static int yuv_fetch_into_vmaf_picture(yuv_input *yuv, FILE *fin, VmafPicture *pic) {
-  (void) yuv;
+static int yuv_fetch_into_vmaf_picture(void *_ctx, FILE *fin, VmafPicture *pic) {
+  (void) _ctx;
   size_t bytes_per_sample = (pic->bpc + 7) / 8;
 
   for (unsigned i = 0; i < 3; i++) {
@@ -172,10 +173,10 @@ static int yuv_fetch_into_vmaf_picture(yuv_input *yuv, FILE *fin, VmafPicture *p
 }
 
 OC_EXTERN const video_input_vtbl YUV_INPUT_VTBL={
-  (raw_input_open_func)yuv_input_open,
-  (video_input_open_func)NULL,
-  (video_input_get_info_func)yuv_input_get_info,
-  (video_input_fetch_frame_func)yuv_input_fetch_frame,
-  (video_input_close_func)yuv_input_close,
-  (video_input_fetch_into_vmaf_picture_func)yuv_fetch_into_vmaf_picture
+  yuv_input_open,
+  NULL,
+  yuv_input_get_info,
+  yuv_input_fetch_frame,
+  yuv_input_close,
+  yuv_fetch_into_vmaf_picture
 };
