@@ -17,7 +17,7 @@ Supported options:
  --width/-w $unsigned:      width
  --height/-h $unsigned:     height
  --pixel_format/-p: $string pixel format (420/422/444)
- --bitdepth/-b $unsigned:   bitdepth (8/10/12)
+ --bitdepth/-b $unsigned:   bitdepth (8/10/12/16)
  --model/-m $params:        model parameters, colon ":" delimited
                             `path=` path to model file
                             `version=` built-in model version
