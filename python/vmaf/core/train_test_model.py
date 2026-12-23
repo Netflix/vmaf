@@ -1620,7 +1620,7 @@ class BootstrapMixin(object):
 
     @override(TrainTestModel)
     def train(self, xys, **kwargs):
-        xys_2d = self._preproc_train(xys)
+        xys_2d = self._preproc_train(xys, **kwargs)
         num_models = self._get_num_models()
         sample_size = xys_2d.shape[0]
         models = []
@@ -1900,7 +1900,7 @@ class ResidueBootstrapMixin(BootstrapMixin):
 
     @override(TrainTestModel)
     def train(self, xys, **kwargs):
-        xys_2d = self._preproc_train(xys)
+        xys_2d = self._preproc_train(xys, **kwargs)
         num_models = self._get_num_models()
         sample_size = xys_2d.shape[0]
         models = []
