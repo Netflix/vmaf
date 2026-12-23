@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -66,6 +67,7 @@ typedef struct VmafContext {
     RegisteredFeatureExtractors registered_feature_extractors;
     VmafFeatureExtractorContextPool *fex_ctx_pool;
     VmafThreadPool *thread_pool;
+    atomic_int thread_err; // last error of the threaded extraction, if any
     VmafFrameSyncContext *framesync;
     VmafPicturePool *picture_pool;
 #ifdef HAVE_CUDA
@@ -138,6 +140,7 @@ int vmaf_init(VmafContext **vmaf, VmafConfiguration cfg)
     if (!v) goto fail;
     memset(v, 0, sizeof(*v));
     v->cfg = cfg;
+    atomic_init(&v->thread_err, 0);
 
     vmaf_init_cpu();
     vmaf_set_cpu_flags_mask(~cfg.cpumask);
@@ -510,6 +513,7 @@ struct ThreadDataBatch {
     RegisteredFeatureExtractors *registered_fex;
     unsigned n_subsample;
     int err;
+    atomic_int *thread_err;
 };
 
 static void threaded_extract_batch_func(void *e, void **thread_data)
@@ -580,6 +584,8 @@ static void threaded_extract_batch_func(void *e, void **thread_data)
     }
 
 unref:
+    if (f->err)
+        atomic_store(f->thread_err, f->err);
     if (f->prev_ref.ref)
         vmaf_picture_unref(&f->prev_ref);
     if (f->prev_prev_ref.ref)
@@ -616,6 +622,7 @@ static int threaded_read_pictures_batch(VmafContext *vmaf, VmafPicture *ref,
         .registered_fex = &vmaf->registered_feature_extractors,
         .n_subsample = vmaf->cfg.n_subsample,
         .err = 0,
+        .thread_err = &vmaf->thread_err,
     };
 
     err = vmaf_thread_pool_enqueue(vmaf->thread_pool, threaded_extract_batch_func,
@@ -836,6 +843,7 @@ static int flush_context_threaded(VmafContext *vmaf)
 {
     int err = 0;
     err |= vmaf_thread_pool_wait(vmaf->thread_pool);
+    err |= atomic_load(&vmaf->thread_err);
     RegisteredFeatureExtractors rfe = vmaf->registered_feature_extractors;
     for (unsigned i = 0; i < rfe.cnt; i++) {
         if (!(rfe.fex_ctx[i]->fex->flags & VMAF_FEATURE_EXTRACTOR_TEMPORAL))
