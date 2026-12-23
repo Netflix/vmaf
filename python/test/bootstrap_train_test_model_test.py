@@ -6,7 +6,7 @@ from vmaf.config import VmafConfig
 from vmaf.core.noref_feature_extractor import MomentNorefFeatureExtractor
 from vmaf.core.train_test_model import BootstrapLibsvmNusvrTrainTestModel, \
     BootstrapSklearnRandomForestTrainTestModel, ResidueBootstrapLibsvmNusvrTrainTestModel, \
-    ResidueBootstrapRandomForestTrainTestModel
+    ResidueBootstrapRandomForestTrainTestModel, LibsvmNusvrTrainTestModel
 from vmaf.routine import read_dataset
 from vmaf.tools.misc import import_python_file
 from vmaf.tools.misc import MyTestCase
@@ -457,6 +457,32 @@ class BootstrapTrainTestModelTestJsonCombined(MyTestCase):
         self.assertAlmostEqual(loaded_model.evaluate_stddev(xs)['mean_stddev'], 0.3970382109813205, places=2)
         self.assertAlmostEqual(loaded_model.evaluate_stddev(xs)['mean_ci95_low'], 3.398421319902801, places=2)
         self.assertAlmostEqual(loaded_model.evaluate_stddev(xs)['mean_ci95_high'], 4.753825575324514, places=2)
+
+
+class BootstrapTrainTestModelFeatureOptionTest(MyTestCase):
+
+    def test_train_keeps_feature_option_dict(self):
+        # the options must be saved in the model, otherwise VmafQualityRunner
+        # extracts the features with the default options at prediction time
+        xys = {
+            'label': np.array([1.0, 2.0, 3.0, 4.0, 5.0]),
+            'content_id': np.array([0, 1, 2, 3, 4]),
+            'VMAF_feature_adm2_score': [0.1, 0.3, 0.5, 0.7, 0.9],
+            'VMAF_feature_vif_scale0_score': [0.2, 0.3, 0.6, 0.7, 0.8],
+        }
+        feature_option_dict = {'VMAF_feature': {'adm_enhn_gain_limit': 1.0,
+                                                'vif_enhn_gain_limit': 1.0}}
+        for model_class in [LibsvmNusvrTrainTestModel,
+                            BootstrapLibsvmNusvrTrainTestModel,
+                            BootstrapSklearnRandomForestTrainTestModel,
+                            ResidueBootstrapLibsvmNusvrTrainTestModel,
+                            ResidueBootstrapRandomForestTrainTestModel]:
+            with self.subTest(model_class=model_class.__name__):
+                param_dict = {'norm_type': 'clip_0to1', 'num_models': 3}
+                model = model_class(param_dict, None)
+                model.train(xys, feature_option_dict=feature_option_dict)
+                self.assertEqual(model.feature_opts_dicts,
+                                 [{'adm_enhn_gain_limit': 1.0}, {'vif_enhn_gain_limit': 1.0}])
 
 
 if __name__ == '__main__':
