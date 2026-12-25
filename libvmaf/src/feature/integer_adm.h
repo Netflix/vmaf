@@ -18,7 +18,7 @@
 extern int32_t div_lookup[65537];
 static const int32_t div_Q_factor = 1073741824; // 2^30
 
-static inline void div_lookup_generator() {
+static inline void div_lookup_generator(void) {
     for (int i = 1; i <= 32768; ++i) {
         int32_t recip = (int32_t)(div_Q_factor / i);
         div_lookup[32768 + i] = recip;

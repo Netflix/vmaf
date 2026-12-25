@@ -36,6 +36,8 @@
 #if HAVE_AVX512
 #include "feature/x86/adm_avx512.h"
 #endif
+#elif ARCH_AARCH64
+#include "feature/arm64/adm_neon.h"
 #endif
 
 #include "adm_ref.c"
@@ -74,14 +76,7 @@ typedef float (*adm_csf_den_s123_fn)(const i4_adm_dwt_band_t *src, int scale,
                                       double adm_csf_diag_scale,
                                       double adm_noise_weight);
 
-#if ARCH_X86
-typedef void (*adm_decouple_row_fn)(AdmBuffer *buf, int src_row, int dst_row, int left, int right, int stride,
-                                    double adm_enhn_gain_limit, int32_t *adm_div_lookup);
-typedef void (*adm_den_row_fn)(const adm_dwt_band_t *src, int row, int left, int right, int src_stride,
-                               uint64_t out[3]);
-typedef void (*adm_den_s123_row_fn)(const i4_adm_dwt_band_t *src, int scale, int row, int left, int right,
-                                    int src_stride, uint32_t shift_cub, uint64_t out[3]);
-
+#if ARCH_X86 || ARCH_AARCH64
 static void dwt2_8_rows(adm_dwt2_row_fn row_fn, const uint8_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf,
                         int w, int h, int src_stride, int dst_stride)
 {
@@ -121,6 +116,27 @@ static void dwt2_s123_rows(adm_dwt2_s123_row_fn row_fn, const int32_t *i4_ref_sc
         row_fn(i4_ref_scale, i4_curr_dis, buf, w, h, ref_stride, dis_stride, dst_stride, scale, i, i,
                col_in0, col_in1);
 }
+
+#define DWT2_ROW_WRAPPERS(isa) \
+static void adm_dwt2_8_##isa(const uint8_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h, \
+                             int src_stride, int dst_stride) \
+{ dwt2_8_rows(adm_dwt2_8_##isa##_row, src, dst, buf, w, h, src_stride, dst_stride); } \
+static void adm_dwt2_16_##isa(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h, \
+                              int src_stride, int dst_stride) \
+{ dwt2_16_rows(adm_dwt2_16_##isa##_row, src, dst, buf, w, h, src_stride, dst_stride); } \
+static void adm_dwt2_s123_combined_##isa(const int32_t *i4_ref_scale, const int32_t *i4_curr_dis, AdmBuffer *buf, \
+                                         int w, int h, int ref_stride, int dis_stride, int dst_stride, int scale) \
+{ dwt2_s123_rows(adm_dwt2_s123_combined_##isa##_row, i4_ref_scale, i4_curr_dis, buf, w, h, ref_stride, \
+                 dis_stride, dst_stride, scale); }
+#endif
+
+#if ARCH_X86
+typedef void (*adm_decouple_row_fn)(AdmBuffer *buf, int src_row, int dst_row, int left, int right, int stride,
+                                    double adm_enhn_gain_limit, int32_t *adm_div_lookup);
+typedef void (*adm_den_row_fn)(const adm_dwt_band_t *src, int row, int left, int right, int src_stride,
+                               uint64_t out[3]);
+typedef void (*adm_den_s123_row_fn)(const i4_adm_dwt_band_t *src, int scale, int row, int left, int right,
+                                    int src_stride, uint32_t shift_cub, uint64_t out[3]);
 
 static void decouple_rows(adm_decouple_row_fn row_fn, AdmBuffer *buf, int w, int h, int stride,
                           double adm_enhn_gain_limit, int32_t *adm_div_lookup)
@@ -184,16 +200,7 @@ static float den_s123_rows(adm_den_s123_row_fn row_fn, const i4_adm_dwt_band_t *
 }
 
 #define ROW_WRAPPERS(isa) \
-static void adm_dwt2_8_##isa(const uint8_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h, \
-                             int src_stride, int dst_stride) \
-{ dwt2_8_rows(adm_dwt2_8_##isa##_row, src, dst, buf, w, h, src_stride, dst_stride); } \
-static void adm_dwt2_16_##isa(const uint16_t *src, const adm_dwt_band_t *dst, AdmBuffer *buf, int w, int h, \
-                              int src_stride, int dst_stride) \
-{ dwt2_16_rows(adm_dwt2_16_##isa##_row, src, dst, buf, w, h, src_stride, dst_stride); } \
-static void adm_dwt2_s123_combined_##isa(const int32_t *i4_ref_scale, const int32_t *i4_curr_dis, AdmBuffer *buf, \
-                                         int w, int h, int ref_stride, int dis_stride, int dst_stride, int scale) \
-{ dwt2_s123_rows(adm_dwt2_s123_combined_##isa##_row, i4_ref_scale, i4_curr_dis, buf, w, h, ref_stride, \
-                 dis_stride, dst_stride, scale); } \
+DWT2_ROW_WRAPPERS(isa) \
 static void adm_decouple_##isa(AdmBuffer *buf, int w, int h, int stride, double limit, int32_t *lookup) \
 { decouple_rows(adm_decouple_##isa##_row, buf, w, h, stride, limit, lookup); } \
 static void adm_decouple_s123_##isa(AdmBuffer *buf, int w, int h, int stride, double limit, int32_t *lookup) \
@@ -213,6 +220,8 @@ ROW_WRAPPERS(avx2)
 #if HAVE_AVX512
 ROW_WRAPPERS(avx512)
 #endif
+#elif ARCH_AARCH64
+DWT2_ROW_WRAPPERS(neon)
 #endif
 
 static adm_dwt2_8_fn get_dwt2_8(unsigned cpu_flags, int w)
@@ -226,25 +235,30 @@ static adm_dwt2_8_fn get_dwt2_8(unsigned cpu_flags, int w)
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512)
         fn = adm_dwt2_8_avx512;
 #endif
+#elif ARCH_AARCH64
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
+        fn = adm_dwt2_8_neon;
 #endif
     return fn;
 }
 
 static adm_dwt2_16_fn get_dwt2_16(unsigned cpu_flags)
 {
-#if ARCH_X86
     adm_dwt2_16_fn fn = adm_dwt2_16;
+#if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = adm_dwt2_16_avx2;
 #if HAVE_AVX512
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512)
         fn = adm_dwt2_16_avx512;
 #endif
-    return fn;
+#elif ARCH_AARCH64
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
+        fn = adm_dwt2_16_neon;
 #else
     (void) cpu_flags;
-    return 0;
 #endif
+    return fn;
 }
 
 static adm_decouple_fn get_decouple(unsigned cpu_flags)
@@ -294,19 +308,21 @@ static adm_decouple_fn get_decouple_s123(unsigned cpu_flags)
 
 static adm_dwt2_s123_fn get_dwt2_s123_combined(unsigned cpu_flags)
 {
-#if ARCH_X86
     adm_dwt2_s123_fn fn = adm_dwt2_s123_combined;
+#if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = adm_dwt2_s123_combined_avx2;
 #if HAVE_AVX512
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512)
         fn = adm_dwt2_s123_combined_avx512;
 #endif
-    return fn;
+#elif ARCH_AARCH64
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
+        fn = adm_dwt2_s123_combined_neon;
 #else
     (void) cpu_flags;
-    return 0;
 #endif
+    return fn;
 }
 
 static adm_csf_den_scale_fn get_csf_den_scale(unsigned cpu_flags)
@@ -801,11 +817,15 @@ static void check_adm_decouple(void)
 
 static void check_adm_dwt2_s123(void)
 {
-    struct adm_test_size sizes[sizeof(post_dwt_sizes) / sizeof(*post_dwt_sizes) + 1];
+    struct adm_test_size sizes[sizeof(post_dwt_sizes) / sizeof(*post_dwt_sizes) + 13];
     size_t nb_sizes = 0;
     for (size_t k = 0; k < sizeof(post_dwt_sizes) / sizeof(*post_dwt_sizes); k++)
         sizes[nb_sizes++] = post_dwt_sizes[k];
     sizes[nb_sizes++] = (struct adm_test_size) { 1920, 16 };
+#if ARCH_AARCH64
+    for (int w = 1; w <= 12; w++)
+        sizes[nb_sizes++] = (struct adm_test_size) { w, 9 };
+#endif
     for (size_t i = 0; i < nb_sizes; i++) {
         const int w = sizes[i].w, h = sizes[i].h;
 
