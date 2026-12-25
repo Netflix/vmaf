@@ -31,6 +31,8 @@
 #if HAVE_AVX512
 #include "x86/adm_avx512.h"
 #endif
+#elif ARCH_AARCH64
+#include "arm64/adm_neon.h"
 #endif
 
 _Static_assert(ONE_BY_15 == 2 * ONE_BY_30, "the centre term shares the product of the filtered csf");
@@ -1501,6 +1503,13 @@ void adm_init_dispatch(AdmState *s)
         s->buf.dwt2_row = bpc == 8 ? adm_dwt2_8_avx512_row : adm_dwt2_16_avx512_row;
     }
 #endif
+#elif ARCH_AARCH64
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) {
+        s->adm_dwt_decouple_cm = adm_dwt_decouple_cm_neon;
+        s->i4_adm_dwt_decouple_cm = i4_adm_dwt_decouple_cm_neon;
+        s->buf.dwt2_row_s123 = adm_dwt2_s123_combined_neon_row;
+        s->buf.dwt2_row = bpc == 8 ? adm_dwt2_8_neon_row : adm_dwt2_16_neon_row;
+    }
 #else
     (void) cpu_flags;
 #endif
