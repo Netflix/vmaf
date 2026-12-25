@@ -335,6 +335,7 @@ if is_asm_enabled
     if host_machine.cpu_family().startswith('arm64') or host_machine.cpu_family().startswith('aarch64')
         arm64_sources = [
           feature_src_dir + 'arm64/vif_neon.c',
+          feature_src_dir + 'arm64/adm_neon.c',
           feature_src_dir + 'arm64/motion_neon.c',
           feature_src_dir + 'arm64/speed_neon.c',
         ]
