@@ -118,7 +118,7 @@ void vmaf_model_destroy(VmafModel *model);
 ```
 
 
-A VMAF score is a fusion of several elementary features which are specified by a model file. The next step is to register all feature extractors required by your model or models with `vmaf_use_features_from_model()`. If there are auxillary metrics (i.e. `PSNR`) you would also like to extract use `vmaf_use_feature()` to register it directly.
+A VMAF score is a fusion of several elementary features which are specified by a model file. The next step is to register all feature extractors required by your model or models with `vmaf_use_features_from_model()`. If there are auxiliary metrics (i.e. `PSNR`) you would also like to extract use `vmaf_use_feature()` to register it directly.
 
 ```c
 int vmaf_use_features_from_model(VmafContext *vmaf, VmafModel *model);
