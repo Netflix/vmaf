@@ -128,16 +128,9 @@ static void adm_dwt2_s123_combined_##isa(const int32_t *i4_ref_scale, const int3
                                          int w, int h, int ref_stride, int dis_stride, int dst_stride, int scale) \
 { dwt2_s123_rows(adm_dwt2_s123_combined_##isa##_row, i4_ref_scale, i4_curr_dis, buf, w, h, ref_stride, \
                  dis_stride, dst_stride, scale); }
-#endif
 
-#if ARCH_X86
 typedef void (*adm_decouple_row_fn)(AdmBuffer *buf, int src_row, int dst_row, int left, int right, int stride,
                                     double adm_enhn_gain_limit, int32_t *adm_div_lookup);
-typedef void (*adm_den_row_fn)(const adm_dwt_band_t *src, int row, int left, int right, int src_stride,
-                               uint64_t out[3]);
-typedef void (*adm_den_s123_row_fn)(const i4_adm_dwt_band_t *src, int scale, int row, int left, int right,
-                                    int src_stride, uint32_t shift_cub, uint64_t out[3]);
-
 static void decouple_rows(adm_decouple_row_fn row_fn, AdmBuffer *buf, int w, int h, int stride,
                           double adm_enhn_gain_limit, int32_t *adm_div_lookup)
 {
@@ -152,6 +145,19 @@ static void decouple_rows(adm_decouple_row_fn row_fn, AdmBuffer *buf, int w, int
     for (int i = top; i < bottom; ++i)
         row_fn(buf, i, i, left, right, stride, adm_enhn_gain_limit, adm_div_lookup);
 }
+
+#define DECOUPLE_ROW_WRAPPERS(isa) \
+static void adm_decouple_##isa(AdmBuffer *buf, int w, int h, int stride, double limit, int32_t *lookup) \
+{ decouple_rows(adm_decouple_##isa##_row, buf, w, h, stride, limit, lookup); } \
+static void adm_decouple_s123_##isa(AdmBuffer *buf, int w, int h, int stride, double limit, int32_t *lookup) \
+{ decouple_rows(adm_decouple_s123_##isa##_row, buf, w, h, stride, limit, lookup); }
+#endif
+
+#if ARCH_X86
+typedef void (*adm_den_row_fn)(const adm_dwt_band_t *src, int row, int left, int right, int src_stride,
+                               uint64_t out[3]);
+typedef void (*adm_den_s123_row_fn)(const i4_adm_dwt_band_t *src, int scale, int row, int left, int right,
+                                    int src_stride, uint32_t shift_cub, uint64_t out[3]);
 
 static float den_scale_rows(adm_den_row_fn row_fn, const adm_dwt_band_t *src, int w, int h, int src_stride,
                             double nvd, int display_height, int mode, double csf_scale, double csf_diag_scale,
@@ -201,10 +207,7 @@ static float den_s123_rows(adm_den_s123_row_fn row_fn, const i4_adm_dwt_band_t *
 
 #define ROW_WRAPPERS(isa) \
 DWT2_ROW_WRAPPERS(isa) \
-static void adm_decouple_##isa(AdmBuffer *buf, int w, int h, int stride, double limit, int32_t *lookup) \
-{ decouple_rows(adm_decouple_##isa##_row, buf, w, h, stride, limit, lookup); } \
-static void adm_decouple_s123_##isa(AdmBuffer *buf, int w, int h, int stride, double limit, int32_t *lookup) \
-{ decouple_rows(adm_decouple_s123_##isa##_row, buf, w, h, stride, limit, lookup); } \
+DECOUPLE_ROW_WRAPPERS(isa) \
 static float adm_csf_den_scale_##isa(const adm_dwt_band_t *src, int w, int h, int src_stride, double nvd, \
                                      int display_height, int mode, double csf_scale, double csf_diag_scale, \
                                      double noise_weight) \
@@ -222,6 +225,7 @@ ROW_WRAPPERS(avx512)
 #endif
 #elif ARCH_AARCH64
 DWT2_ROW_WRAPPERS(neon)
+DECOUPLE_ROW_WRAPPERS(neon)
 #endif
 
 static adm_dwt2_8_fn get_dwt2_8(unsigned cpu_flags, int w)
@@ -271,6 +275,9 @@ static adm_decouple_fn get_decouple(unsigned cpu_flags)
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512)
         fn = adm_decouple_avx512;
 #endif
+#elif ARCH_AARCH64
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
+        fn = adm_decouple_neon;
 #else
     (void) cpu_flags;
 #endif
@@ -291,19 +298,21 @@ static AdmState dispatch_state(unsigned cpu_flags, bool approx, int bpc)
 
 static adm_decouple_fn get_decouple_s123(unsigned cpu_flags)
 {
-#if ARCH_X86
     adm_decouple_fn fn = adm_decouple_s123;
+#if ARCH_X86
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX2)
         fn = adm_decouple_s123_avx2;
 #if HAVE_AVX512
     if (cpu_flags & VMAF_X86_CPU_FLAG_AVX512)
         fn = adm_decouple_s123_avx512;
 #endif
-    return fn;
+#elif ARCH_AARCH64
+    if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON)
+        fn = adm_decouple_s123_neon;
 #else
     (void) cpu_flags;
-    return 0;
 #endif
+    return fn;
 }
 
 static adm_dwt2_s123_fn get_dwt2_s123_combined(unsigned cpu_flags)
@@ -682,7 +691,11 @@ static void check_adm_decouple(void)
         { 16, 16 },
         { 33, 21 }, { 65, 49 }, { 32, 20 }, { 64, 48 },
     };
+#if ARCH_AARCH64
+    const int patterns = 8;
+#else
     const int patterns = 7;
+#endif
     static const double gains[] = {
         1.0, 1.1, 1.5, 2.0, 3.0, DEFAULT_ADM_ENHN_GAIN_LIMIT,
     };
@@ -747,6 +760,10 @@ static void check_adm_decouple(void)
                                     dis[band][off] = (int16_t)(sign * th);
                                 }
                             }
+                        } else if (pattern == 7) {
+                            /* the squared magnitude of the reference is 2^31 */
+                            ref[band][off] = band < 2 ? INT16_MIN : 100;
+                            dis[band][off] = band == 0 ? INT16_MIN : band == 1 ? 0 : 300;
                         } else if (pattern == 5) {
                             const int value = (checkasm_rand_uint32() % 1601) - 800;
                             const int mult = 2 + (int)(checkasm_rand_uint32() % 39);
@@ -976,7 +993,11 @@ static void check_adm_decouple_s123(void)
         checkasm_declare(void, AdmBuffer *, int, int, int, double, int32_t *);
 
         const double gains[] = { 1.0, 1.1, DEFAULT_ADM_ENHN_GAIN_LIMIT };
+#if ARCH_AARCH64
+        const int patterns = 13;
+#else
         const int patterns = 12;
+#endif
         for (int pattern = 0; pattern < patterns; pattern++) {
             int32_t *refs[] = { buf_c.i4_ref_dwt2.band_h,
                 buf_c.i4_ref_dwt2.band_v, buf_c.i4_ref_dwt2.band_d };
@@ -1041,6 +1062,16 @@ static void check_adm_decouple_s123(void)
                         o = band == 1 ? 0 : base;
                         d = band == 1 ? (int32_t)((base / 3) * tan(M_PI / 180.0)) +
                             (k % 5) - 2 : base / 3;
+                    }
+                    if (pattern == 12) {
+                        /* sums that must not be rounded to double before float, and a ratio that overflows 32 bits */
+                        static const int32_t edge[3][3][2] = {
+                            { { 665414848, 656211878 }, { 849119775, 868167858 }, { 1000, 3000 } },
+                            { { 1564802414, 807306392 }, { 1220981724, 652907915 }, { 1, 1 << 17 } },
+                            { { 33554431, 13677785 }, { 88842240, 38219842 }, { 1000, 3000 } },
+                        };
+                        o = edge[k % 3][band][0];
+                        d = edge[k % 3][band][1];
                     }
                     refs_a[band][k] = refs[band][k] = o;
                     dist_a[band][k] = dist[band][k] = d;
@@ -1456,8 +1487,10 @@ static void check_adm_cm_pipe(void)
                                         num_u, aim_u, den_u, num_c, aim_c, den_c);
                         }
 
+#if ARCH_X86
                         if (w_half <= 16)
                             continue;
+#endif
 
                         float aim_p, den_p;
                         const AdmState dispatch_p = dispatch_state(flags, false, bpc);
@@ -1637,6 +1670,72 @@ static void check_adm_i4_cm_pipe(void)
     }
 }
 
+#if ARCH_AARCH64
+static void check_adm_cm_options(void)
+{
+    static const struct adm_test_size sizes[] = { { 20, 20 }, { 32, 40 }, { 34, 28 }, { 67, 45 }, { 130, 64 } };
+    div_lookup_generator();
+    const AdmState c = dispatch_state(0, false, 16);
+    const AdmState simd = dispatch_state(checkasm_get_cpu_flags(), false, 16);
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(*sizes); i++)
+    for (int scale = 0; scale < 4; scale++)
+    for (int mode = 0; mode < 4; mode++) {
+        const int w = sizes[i].w, h = sizes[i].h;
+        if (scale ? !checkasm_check_func(simd.i4_adm_dwt_decouple_cm, "i4_adm_cm_%dx%d_scale%d_csf%d", w, h, scale, mode)
+                  : !checkasm_check_func(simd.adm_dwt_decouple_cm, "adm_cm_%dx%d_csf%d", w, h, mode))
+            continue;
+
+        AdmBuffer buf;
+        if (adm_ref_buffer_alloc(&buf, 2 * w, 2 * h)) continue;
+        dwt2_src_indices_filt(buf.ind_y, buf.ind_x, w, h);
+        dwt_clear_region(&buf);
+        const size_t n = (size_t) w * h;
+        uint16_t *src16[2] = { malloc(n * sizeof(uint16_t)), malloc(n * sizeof(uint16_t)) };
+        int32_t *src32[2] = { malloc(n * sizeof(int32_t)), malloc(n * sizeof(int32_t)) };
+        for (int rep = 0; rep < 4; rep++) {
+            for (size_t k = 0; k < n; k++) {
+                const uint32_t o = checkasm_rand_uint32(), d = (rep & 1) ? checkasm_rand_uint32() : o / 2;
+                const int shift = scale == 1 ? 17 : 7;
+                src16[0][k] = rep & 1 ? -(o >> 31) : o >> 16;
+                src16[1][k] = rep & 1 ? -(d >> 31) : d >> 16;
+                src32[0][k] = (int32_t) o >> shift;
+                src32[1][k] = (int32_t) d >> shift;
+            }
+            AdmCsf csf[2][4];
+            ref_csf_init(csf[0], DEFAULT_ADM_NORM_VIEW_DIST, DEFAULT_ADM_REF_DISPLAY_HEIGHT, mode,
+                         DEFAULT_ADM_CSF_SCALE, DEFAULT_ADM_CSF_DIAG_SCALE, DEFAULT_ADM_NOISE_WEIGHT);
+            ref_csf_init(csf[1], 4.5, DEFAULT_ADM_REF_DISPLAY_HEIGHT, mode, DEFAULT_ADM_CSF_SCALE,
+                         DEFAULT_ADM_CSF_DIAG_SCALE, 0.5);
+            if (rep & 2) {
+                csf[1][0].i_rfactor[0] = UINT16_MAX;    /* products that don't fit in 16 bits */
+                csf[1][0].i_rfactor[2] = 32768;    /* products half way between two results */
+                csf[1][scale].rfactor[2] = UINT32_MAX;
+            }
+            const AdmCsf *const two[2] = { &csf[0][scale], &csf[1][scale] };
+            float out[2][3][2];
+            for (int s = 0; s < 2; s++) {
+                const AdmState *d = s ? &simd : &c;
+                if (scale)
+                    run_pipe123_vd(d, &buf, src32[0], src32[1], w, w, h, scale, buf.stride, two, 2, out[s][0],
+                                   out[s][1], out[s][2]);
+                else
+                    run_pipe0_vd(d, &buf, src16[0], src16[1], w, w, h, 16, buf.stride, two, 2, out[s][0],
+                                 out[s][1], out[s][2]);
+            }
+            if (memcmp(out[0], out[1], sizeof(out[0])) && checkasm_fail())
+                for (int v = 0; v < 2; v++)
+                    fprintf(stderr, "C %.9g / %.9g / %.9g, simd %.9g / %.9g / %.9g\n", out[0][0][v], out[0][1][v],
+                            out[0][2][v], out[1][0][v], out[1][1][v], out[1][2][v]);
+        }
+        for (int k = 0; k < 2; k++) {
+            free(src16[k]);
+            free(src32[k]);
+        }
+        adm_ref_buffer_free(&buf);
+    }
+}
+#endif
+
 void checkasm_check_adm(void)
 {
     check_adm_dwt2();
@@ -1661,4 +1760,9 @@ void checkasm_check_adm(void)
     checkasm_report("adm_cm_pipe");
     check_adm_i4_cm_pipe();
     checkasm_report("adm_i4_cm_pipe");
+
+#if ARCH_AARCH64
+    check_adm_cm_options();
+    checkasm_report("adm_cm_options");
+#endif
 }

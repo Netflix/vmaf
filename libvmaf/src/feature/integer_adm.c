@@ -1505,6 +1505,8 @@ void adm_init_dispatch(AdmState *s)
 #endif
 #elif ARCH_AARCH64
     if (cpu_flags & VMAF_ARM_CPU_FLAG_NEON) {
+        s->adm_dwt_decouple_cm = adm_dwt_decouple_cm_neon;
+        s->i4_adm_dwt_decouple_cm = i4_adm_dwt_decouple_cm_neon;
         s->buf.dwt2_row_s123 = adm_dwt2_s123_combined_neon_row;
         s->buf.dwt2_row = bpc == 8 ? adm_dwt2_8_neon_row : adm_dwt2_16_neon_row;
     }
