@@ -135,8 +135,8 @@ void _iqa_convolve(float *img, int w, int h, const struct _kernel *k, float *res
     }
 
     /* filter vertically */
-    for (x=0; x<dst_w; ++x) {
-        for (y=0; y<dst_h; ++y) {
+    for (y=0; y<dst_h; ++y) {
+        for (x=0; x<dst_w; ++x) {
             sum = 0.0;
             k_offset = 0;
             ky = y+vc;
