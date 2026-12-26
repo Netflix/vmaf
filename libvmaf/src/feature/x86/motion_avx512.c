@@ -19,6 +19,7 @@
 #include <immintrin.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdbool.h>
 #include <stdlib.h>
 
 #include "feature/integer_motion.h"
@@ -115,6 +116,89 @@ x_conv_row_sad_avx512(const int32_t *y_row, unsigned w)
     return row_sad;
 }
 
+
+/* The vertical pass computes y = (sum of five differences times the taps + round) >> bpc, and
+ * the horizontal pass sums |(sum of five y times the taps + 2^15) >> 16|. The taps add up to
+ * 65536 and the differences of bpc bits (bpc <= 14) fit in 16 bits, so the first sum fits in
+ * 32 bits, and so does the second one when |y| < 2^15; both are then done with vpmaddwd on
+ * 16 bit lanes, which gives exactly the results of the 64 bit code. A row with a larger y
+ * is redone with the 64 bit code. The y values go to y_row as int16 (from index 8, with the
+ * mirrored columns around the row), which is why the fast path needs w >= 64. */
+#define FAST_Y_OFFSET 8
+
+static inline __m512i taps_pair(int lo, int hi)
+{
+    return _mm512_set1_epi32((int32_t)(((uint32_t)hi << 16) | (uint16_t)lo));
+}
+
+/* d[0..4] are the 32 column differences of the five rows (int16). Returns the y of the 32
+ * columns as int16 in the column order, and sets *ovf when one of them does not fit. */
+static inline __m512i vertical_y32(const __m512i d[5], unsigned bpc, __m512i *ovf)
+{
+    const __m512i c01 = taps_pair(3571, 16004);
+    const __m512i c2z = taps_pair(26386, 0);
+    const __m512i zero = _mm512_setzero_si512();
+    const __m128i shift = _mm_cvtsi32_si128((int)bpc);
+    const __m512i round = _mm512_set1_epi32(1 << (bpc - 1));
+
+    const __m512i s04 = _mm512_add_epi16(d[0], d[4]);
+    const __m512i s13 = _mm512_add_epi16(d[1], d[3]);
+    __m512i lo = _mm512_add_epi32(_mm512_madd_epi16(_mm512_unpacklo_epi16(s04, s13), c01),
+                                  _mm512_madd_epi16(_mm512_unpacklo_epi16(d[2], zero), c2z));
+    __m512i hi = _mm512_add_epi32(_mm512_madd_epi16(_mm512_unpackhi_epi16(s04, s13), c01),
+                                  _mm512_madd_epi16(_mm512_unpackhi_epi16(d[2], zero), c2z));
+    lo = _mm512_sra_epi32(_mm512_add_epi32(lo, round), shift);
+    hi = _mm512_sra_epi32(_mm512_add_epi32(hi, round), shift);
+
+    /* y + 2^15 has bits above 15 set when y is outside int16 */
+    const __m512i bias = _mm512_set1_epi32(1 << 15);
+    *ovf = _mm512_or_si512(*ovf, _mm512_srli_epi32(_mm512_add_epi32(lo, bias), 16));
+    *ovf = _mm512_or_si512(*ovf, _mm512_srli_epi32(_mm512_add_epi32(hi, bias), 16));
+    /* packs works within the 128 bit lanes: lane l gets columns 8l..8l+7 in order */
+    return _mm512_packs_epi32(lo, hi);
+}
+
+/* the horizontal pass over the int16 y row (with the mirrored columns written around it) */
+static inline uint32_t horizontal_sad16(const int16_t *y, unsigned w)
+{
+    const __m512i c01 = taps_pair(3571, 16004);
+    const __m512i c23 = taps_pair(26386, 16004);
+    const __m512i c4z = taps_pair(3571, 0);
+    const __m512i round = _mm512_set1_epi32(1 << 15);
+
+    __m512i acc = _mm512_setzero_si512();
+    unsigned j = 0;
+    for (; j + 32 <= w; j += 32) {
+        __m512i e = _mm512_add_epi32(
+            _mm512_add_epi32(_mm512_madd_epi16(_mm512_loadu_si512((const void *)(y + j - 2)), c01),
+                             _mm512_madd_epi16(_mm512_loadu_si512((const void *)(y + j)), c23)),
+            _mm512_madd_epi16(_mm512_loadu_si512((const void *)(y + j + 2)), c4z));
+        __m512i o = _mm512_add_epi32(
+            _mm512_add_epi32(_mm512_madd_epi16(_mm512_loadu_si512((const void *)(y + j - 1)), c01),
+                             _mm512_madd_epi16(_mm512_loadu_si512((const void *)(y + j + 1)), c23)),
+            _mm512_madd_epi16(_mm512_loadu_si512((const void *)(y + j + 3)), c4z));
+        e = _mm512_abs_epi32(_mm512_srai_epi32(_mm512_add_epi32(e, round), 16));
+        o = _mm512_abs_epi32(_mm512_srai_epi32(_mm512_add_epi32(o, round), 16));
+        acc = _mm512_add_epi32(acc, _mm512_add_epi32(e, o));
+    }
+    uint32_t sad = (uint32_t)_mm512_reduce_add_epi32(acc);
+    for (; j < w; j++) {
+        int32_t accum = 3571 * (y[j - 2] + y[j + 2]) + 16004 * (y[j - 1] + y[j + 1]) + 26386 * y[j];
+        sad += (uint32_t)abs((accum + (1 << 15)) >> 16);
+    }
+    return sad;
+}
+
+/* writes the mirrored columns around the int16 row y[0..w-1] */
+static inline void mirror_pad16(int16_t *y, unsigned w)
+{
+    y[-2] = y[2];
+    y[-1] = y[1];
+    y[w] = y[w - 2];
+    y[w + 1] = y[w - 3];
+    for (int k = 2; k < 8; k++) y[w + k] = 0;
+}
+
 uint64_t motion_score_pipeline_16_avx512(const uint8_t *prev_u8, ptrdiff_t prev_stride,
                                          const uint8_t *cur_u8, ptrdiff_t cur_stride,
                                          int32_t *y_row, unsigned w, unsigned h,
@@ -132,6 +216,7 @@ uint64_t motion_score_pipeline_16_avx512(const uint8_t *prev_u8, ptrdiff_t prev_
     const __m512i bpc_vec = _mm512_set1_epi64(bpc);
 
     uint64_t sad = 0;
+    const bool fast = bpc <= 14 && w >= 64;
 
     for (unsigned i = 0; i < h; i++) {
         const uint16_t *pp[5], *cp[5];
@@ -139,6 +224,40 @@ uint64_t motion_score_pipeline_16_avx512(const uint8_t *prev_u8, ptrdiff_t prev_
             int r = mirror((int)i - 2 + k, (int)h);
             pp[k] = prev + r * p_stride;
             cp[k] = cur + r * c_stride;
+        }
+
+        if (fast) {
+            int16_t *y16 = (int16_t *)y_row + FAST_Y_OFFSET;
+            __m512i ovf = _mm512_setzero_si512();
+            __m512i nz = _mm512_setzero_si512();
+            unsigned j = 0;
+            for (; j + 32 <= w; j += 32) {
+                __m512i d[5];
+                for (int k = 0; k < 5; k++)
+                    d[k] = _mm512_sub_epi16(_mm512_loadu_si512((const void *)(pp[k] + j)),
+                                            _mm512_loadu_si512((const void *)(cp[k] + j)));
+                const __m512i y = vertical_y32(d, bpc, &ovf);
+                _mm512_storeu_si512((void *)(y16 + j), y);
+                nz = _mm512_or_si512(nz, y);
+            }
+            bool wide = _mm512_test_epi32_mask(ovf, ovf) != 0;
+            int32_t nz_tail = 0;
+            for (; j < w && !wide; j++) {
+                int32_t accum = 0;
+                for (int k = 0; k < 5; k++)
+                    accum += (int32_t)filter[k] * ((int32_t)pp[k][j] - (int32_t)cp[k][j]);
+                const int32_t v = (accum + (1 << (bpc - 1))) >> bpc;
+                if (v < -32768 || v > 32767) wide = true;
+                y16[j] = (int16_t)v;
+                nz_tail |= v;
+            }
+            if (!wide) {
+                if (_mm512_test_epi32_mask(nz, nz) == 0 && !nz_tail) continue;
+                mirror_pad16(y16, w);
+                sad += horizontal_sad16(y16, w);
+                continue;
+            }
+            /* a y outside int16: this row takes the 64 bit code below */
         }
 
         unsigned j;
@@ -220,6 +339,7 @@ uint64_t motion_score_pipeline_8_avx512(const uint8_t *prev, ptrdiff_t prev_stri
     const __m512i round8 = _mm512_set1_epi32(1 << 7);
 
     uint64_t sad = 0;
+    const bool fast = w >= 64;
 
     for (unsigned i = 0; i < h; i++) {
         const uint8_t *p[5], *c[5];
@@ -227,6 +347,40 @@ uint64_t motion_score_pipeline_8_avx512(const uint8_t *prev, ptrdiff_t prev_stri
             int r = mirror((int)i - 2 + k, (int)h);
             p[k] = prev + r * prev_stride;
             c[k] = cur + r * cur_stride;
+        }
+
+        if (fast) {
+            int16_t *y16 = (int16_t *)y_row + FAST_Y_OFFSET;
+            __m512i ovf = _mm512_setzero_si512();
+            __m512i nz = _mm512_setzero_si512();
+            unsigned j = 0;
+            for (; j + 32 <= w; j += 32) {
+                __m512i d[5];
+                for (int k = 0; k < 5; k++)
+                    d[k] = _mm512_sub_epi16(
+                        _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(p[k] + j))),
+                        _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)(c[k] + j))));
+                const __m512i y = vertical_y32(d, 8, &ovf);
+                _mm512_storeu_si512((void *)(y16 + j), y);
+                nz = _mm512_or_si512(nz, y);
+            }
+            bool wide = _mm512_test_epi32_mask(ovf, ovf) != 0;
+            int32_t nz_tail = 0;
+            for (; j < w && !wide; j++) {
+                int32_t accum = 0;
+                for (int k = 0; k < 5; k++)
+                    accum += (int32_t)filter[k] * ((int32_t)p[k][j] - (int32_t)c[k][j]);
+                const int32_t v = (accum + (1 << 7)) >> 8;
+                if (v < -32768 || v > 32767) wide = true;
+                y16[j] = (int16_t)v;
+                nz_tail |= v;
+            }
+            if (!wide) {
+                if (_mm512_test_epi32_mask(nz, nz) == 0 && !nz_tail) continue;
+                mirror_pad16(y16, w);
+                sad += horizontal_sad16(y16, w);
+                continue;
+            }
         }
 
         unsigned j;

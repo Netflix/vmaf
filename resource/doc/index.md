@@ -17,7 +17,7 @@ This is an overview of the available documentation in the VMAF repository.
 ## Software
 
 - [Python library](python.md) – explains the Python wrapper for VMAF
-- [ffmpeg](ffmpeg.md) – how to use VMAF in conjunction with FFmpeg
+- [ffmpeg](https://ffmpeg.org/ffmpeg-filters.html#libvmaf) – how to use VMAF in conjunction with FFmpeg (documented by FFmpeg)
 - [Docker](docker.md) – how to run VMAF with Docker
 - [External resources](external_resource.md) – e.g. software using VMAF
 - [MATLAB](matlab_usage.md) – running other quality algorithms (ST-RRED, ST-MAD, SpEED-QA, and BRISQUE) with MATLAB

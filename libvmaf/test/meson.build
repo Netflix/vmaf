@@ -113,6 +113,13 @@ test_cambi = executable('test_cambi',
     dependencies: [thread_lib, cuda_dependency, stdatomic_dependency]
 )
 
+test_cambi_pooling = executable('test_cambi_pooling',
+    ['test.c', 'test_cambi_pooling.c', '../src/picture.c', '../src/mem.c', '../src/ref.c'],
+    include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
+    link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+    dependencies: [thread_lib, cuda_dependency, stdatomic_dependency]
+)
+
 test_luminance_tools = executable('test_luminance_tools',
     ['test.c', 'test_luminance_tools.c'],
     include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
@@ -244,6 +251,7 @@ test('test_ref', test_ref)
 test('test_feature', test_feature)
 test('test_ciede', test_ciede)
 test('test_cambi', test_cambi)
+test('test_cambi_pooling', test_cambi_pooling)
 test('test_luminance_tools', test_luminance_tools)
 test('test_cli_parse', test_cli_parse)
 test('test_psnr', test_psnr)
