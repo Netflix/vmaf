@@ -461,28 +461,44 @@ class BootstrapTrainTestModelTestJsonCombined(MyTestCase):
 
 class BootstrapTrainTestModelFeatureOptionTest(MyTestCase):
 
-    def test_train_keeps_feature_option_dict(self):
-        # the options must be saved in the model, otherwise VmafQualityRunner
-        # extracts the features with the default options at prediction time
-        xys = {
+    MODEL_CLASSES = [LibsvmNusvrTrainTestModel,
+                     BootstrapLibsvmNusvrTrainTestModel,
+                     BootstrapSklearnRandomForestTrainTestModel,
+                     ResidueBootstrapLibsvmNusvrTrainTestModel,
+                     ResidueBootstrapRandomForestTrainTestModel]
+
+    def setUp(self):
+        super().setUp()
+        self.xys = {
             'label': np.array([1.0, 2.0, 3.0, 4.0, 5.0]),
             'content_id': np.array([0, 1, 2, 3, 4]),
             'VMAF_feature_adm2_score': [0.1, 0.3, 0.5, 0.7, 0.9],
             'VMAF_feature_vif_scale0_score': [0.2, 0.3, 0.6, 0.7, 0.8],
         }
-        feature_option_dict = {'VMAF_feature': {'adm_enhn_gain_limit': 1.0,
-                                                'vif_enhn_gain_limit': 1.0}}
-        for model_class in [LibsvmNusvrTrainTestModel,
-                            BootstrapLibsvmNusvrTrainTestModel,
-                            BootstrapSklearnRandomForestTrainTestModel,
-                            ResidueBootstrapLibsvmNusvrTrainTestModel,
-                            ResidueBootstrapRandomForestTrainTestModel]:
+        self.feature_option_dict = {'VMAF_feature': {'adm_enhn_gain_limit': 1.0,
+                                                     'vif_enhn_gain_limit': 1.0}}
+        self.param_dict = {'norm_type': 'clip_0to1', 'num_models': 3}
+
+    def test_train_keeps_feature_option_dict(self):
+        # the options must be saved in the model, otherwise VmafQualityRunner
+        # extracts the features with the default options at prediction time
+        for model_class in self.MODEL_CLASSES:
             with self.subTest(model_class=model_class.__name__):
-                param_dict = {'norm_type': 'clip_0to1', 'num_models': 3}
-                model = model_class(param_dict, None)
-                model.train(xys, feature_option_dict=feature_option_dict)
+                model = model_class(self.param_dict, None)
+                model.train(self.xys, feature_option_dict=self.feature_option_dict)
                 self.assertEqual(model.feature_opts_dicts,
                                  [{'adm_enhn_gain_limit': 1.0}, {'vif_enhn_gain_limit': 1.0}])
+
+    def test_retrain_with_defaults_clears_feature_option_dict(self):
+        # retraining the same instance without options must not keep the
+        # options of the previous training
+        for model_class in self.MODEL_CLASSES:
+            with self.subTest(model_class=model_class.__name__):
+                model = model_class(self.param_dict, None)
+                model.train(self.xys, feature_option_dict=self.feature_option_dict)
+                model.train(self.xys, feature_option_dict=None)
+                self.assertIsNone(model.feature_opts_dicts)
+                self.assertNotIn('feature_opts_dicts', model.model_dict)
 
 
 if __name__ == '__main__':

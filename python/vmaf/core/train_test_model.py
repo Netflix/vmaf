@@ -714,6 +714,9 @@ class TrainTestModel(TypeVersionEnabled):
         self.feature_names = feature_names
         if feature_option_dict is not None:
             self.feature_opts_dicts = self.get_feature_opts_dicts(feature_names, feature_option_dict)
+        else:
+            # clear the options left by a previous training of this instance
+            self.model_dict.pop('feature_opts_dicts', None)
         # note that feature_names is property (write). below cannot yet use
         # self.feature_names since additional things (_assert_trained()) is
         # not ready yet
