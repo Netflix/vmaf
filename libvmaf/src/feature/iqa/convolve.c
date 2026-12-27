@@ -94,7 +94,7 @@ void _iqa_convolve(float *img, int w, int h, const struct _kernel *k, float *res
 
     /* use 1D separable filter */
 
-    int x,y,kx,ky,u,v;
+    int x,y,u,v;
     int uc = k->w/2;
     int vc = k->h/2;
     int kw_even = (k->w&1)?0:1;
@@ -102,8 +102,8 @@ void _iqa_convolve(float *img, int w, int h, const struct _kernel *k, float *res
     int dst_w = w - k->w + 1;
     int dst_h = h - k->h + 1;
     int img_offset,k_offset;
-    double sum;
-    float scale, *dst;
+    double *row_sum;
+    float coeff, scale, *dst;
     float *img_cache;
 
     /* Kernel is applied to all positions where the kernel is fully contained
@@ -112,44 +112,47 @@ void _iqa_convolve(float *img, int w, int h, const struct _kernel *k, float *res
 
     /* create cache */
     img_cache = (float *)calloc(w*h, sizeof(float));
-    if (!img_cache)
+    row_sum = (double *)malloc(w * sizeof(double));
+    if (!img_cache || !row_sum)
         assert(0);
 
     dst = result;
     if (!dst)
         dst = img; /* Convolve in-place */
 
+    /* Add one tap at a time to a whole row, so that the inner loops vectorize.
+     * Each output still sums its taps in the same order. */
+
     /* filter horizontally */
     for (y=-vc; y<dst_h+vc; ++y) {
-        for (x=0; x<dst_w; ++x) {
-            sum = 0.0;
-            k_offset = 0;
-            ky = y+vc;
-            kx = x+uc;
-            img_offset = ky*w + kx;
-            for (u=-uc; u<=uc-kw_even; ++u, ++k_offset) {
-                sum += img[img_offset + u] * k->kernel_h[k_offset];
-            }
-            img_cache[img_offset] = (float)(sum * scale);
+        img_offset = (y+vc)*w + uc;
+        for (x=0; x<dst_w; ++x)
+            row_sum[x] = 0.0;
+        for (u=-uc, k_offset=0; u<=uc-kw_even; ++u, ++k_offset) {
+            coeff = k->kernel_h[k_offset];
+            for (x=0; x<dst_w; ++x)
+                row_sum[x] += img[img_offset + u + x] * coeff;
         }
+        for (x=0; x<dst_w; ++x)
+            img_cache[img_offset + x] = (float)(row_sum[x] * scale);
     }
 
     /* filter vertically */
-    for (x=0; x<dst_w; ++x) {
-        for (y=0; y<dst_h; ++y) {
-            sum = 0.0;
-            k_offset = 0;
-            ky = y+vc;
-            kx = x+uc;
-            img_offset = ky*w + kx;
-            for (v=-vc; v<=vc-kh_even; ++v, ++k_offset) {
-                sum += img_cache[img_offset + v*w] * k->kernel_v[k_offset];
-            }
-            dst[y*dst_w + x] = (float)(sum * scale);
+    for (y=0; y<dst_h; ++y) {
+        img_offset = (y+vc)*w + uc;
+        for (x=0; x<dst_w; ++x)
+            row_sum[x] = 0.0;
+        for (v=-vc, k_offset=0; v<=vc-kh_even; ++v, ++k_offset) {
+            coeff = k->kernel_v[k_offset];
+            for (x=0; x<dst_w; ++x)
+                row_sum[x] += img_cache[img_offset + v*w + x] * coeff;
         }
+        for (x=0; x<dst_w; ++x)
+            dst[y*dst_w + x] = (float)(row_sum[x] * scale);
     }
 
     /* free cache */
+    free(row_sum);
     free(img_cache);
 
 #else /* use 2D filter */
