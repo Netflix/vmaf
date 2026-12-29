@@ -728,6 +728,13 @@ static int y4m_input_open_impl(y4m_input *_y4m,FILE *_fin){
   _y4m->pic_y=(_y4m->frame_h-_y4m->pic_h)>>1&~1;
   _y4m->dst_buf=(unsigned char *)malloc(_y4m->dst_buf_sz);
   _y4m->aux_buf=_y4m->aux_buf_sz?(unsigned char *)malloc(_y4m->aux_buf_sz):NULL;
+  if(!_y4m->dst_buf || (_y4m->aux_buf_sz && !_y4m->aux_buf)){
+    free(_y4m->dst_buf);
+    free(_y4m->aux_buf);
+    _y4m->dst_buf=NULL;
+    _y4m->aux_buf=NULL;
+    return -1;
+  }
   return 0;
 }
 
@@ -860,7 +867,17 @@ static int y4m_fetch_into_vmaf_picture(y4m_input *_y4m, FILE *_fin, VmafPicture 
 
   for (unsigned i = 0; i < 3; i++) {
     size_t row_bytes = (size_t)pic->w[i] * bytes_per_sample;
-    if (!shift && pic->stride[i] == (ptrdiff_t)row_bytes) {
+    /* Subsampled planes round up in the file, but down in a VmafPicture.
+       Read and discard the samples which do not fit in the picture. */
+    unsigned dec_h = i ? _y4m->src_c_dec_h : 1;
+    unsigned dec_v = i ? _y4m->src_c_dec_v : 1;
+    unsigned src_w = (_y4m->pic_w + dec_h - 1) / dec_h;
+    unsigned src_h = (_y4m->pic_h + dec_v - 1) / dec_v;
+    if (pic->w[i] > src_w || pic->h[i] > src_h) return -1;
+    size_t src_row_bytes = (size_t)src_w * bytes_per_sample;
+    size_t extra_row_bytes = src_row_bytes - row_bytes;
+    size_t extra_rows_bytes = (size_t)(src_h - pic->h[i]) * src_row_bytes;
+    if (!shift && !extra_row_bytes && pic->stride[i] == (ptrdiff_t)row_bytes) {
       if (fread(pic->data[i], 1, row_bytes * pic->h[i], _fin) != row_bytes * pic->h[i]) {
         fprintf(stderr, "Error reading YUV frame data.\n");
         return -1;
@@ -868,7 +885,9 @@ static int y4m_fetch_into_vmaf_picture(y4m_input *_y4m, FILE *_fin, VmafPicture 
     } else {
       uint8_t *dst = pic->data[i];
       for (unsigned j = 0; j < pic->h[i]; j++) {
-        if (fread(dst, 1, row_bytes, _fin) != row_bytes) {
+        if (fread(dst, 1, row_bytes, _fin) != row_bytes ||
+            (extra_row_bytes &&
+             fread(_y4m->dst_buf, 1, extra_row_bytes, _fin) != extra_row_bytes)) {
           fprintf(stderr, "Error reading YUV frame data.\n");
           return -1;
         }
@@ -877,6 +896,11 @@ static int y4m_fetch_into_vmaf_picture(y4m_input *_y4m, FILE *_fin, VmafPicture 
                                   ((uint16_t *)dst)[k]) << shift;
         dst += pic->stride[i];
       }
+    }
+    if (extra_rows_bytes &&
+        fread(_y4m->dst_buf, 1, extra_rows_bytes, _fin) != extra_rows_bytes) {
+      fprintf(stderr, "Error reading YUV frame data.\n");
+      return -1;
     }
   }
 
