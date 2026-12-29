@@ -134,6 +134,13 @@ test_cli_parse = executable('test_cli_parse',
     dependencies : getopt_dependency
 )
 
+test_video_input = executable('test_video_input',
+    ['test.c', 'test_video_input.c', '../tools/vidinput.c', '../tools/yuv_input.c', '../tools/y4m_input.c'],
+    include_directories : [libvmaf_inc, test_inc, include_directories('../tools/')],
+    link_with : get_option('default_library') == 'both' ? libvmaf.get_static_lib() : libvmaf,
+    c_args : [compat_cflags],
+)
+
 test_psnr = executable('test_psnr',
     ['test.c', 'test_psnr.c', '../src/picture.c'],
     include_directories : [libvmaf_inc, test_inc, include_directories('../src/')],
@@ -254,6 +261,7 @@ test('test_cambi', test_cambi)
 test('test_cambi_pooling', test_cambi_pooling)
 test('test_luminance_tools', test_luminance_tools)
 test('test_cli_parse', test_cli_parse)
+test('test_video_input', test_video_input)
 test('test_psnr', test_psnr)
 test('test_framesync', test_framesync)
 test('test_propagate_metadata', test_propagate_metadata)

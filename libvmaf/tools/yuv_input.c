@@ -141,12 +141,21 @@ static void yuv_input_close(yuv_input *_yuv){
 }
 
 static int yuv_fetch_into_vmaf_picture(yuv_input *yuv, FILE *fin, VmafPicture *pic) {
-  (void) yuv;
   size_t bytes_per_sample = (pic->bpc + 7) / 8;
 
   for (unsigned i = 0; i < 3; i++) {
     size_t row_bytes = (size_t)pic->w[i] * bytes_per_sample;
-    if (pic->stride[i] == (ptrdiff_t)row_bytes) {
+    /* Subsampled planes round up in the file, but down in a VmafPicture.
+       Read and discard the samples which do not fit in the picture. */
+    unsigned dec_h = i ? yuv->src_c_dec_h : 1;
+    unsigned dec_v = i ? yuv->src_c_dec_v : 1;
+    unsigned src_w = (yuv->width + dec_h - 1) / dec_h;
+    unsigned src_h = (yuv->height + dec_v - 1) / dec_v;
+    if (pic->w[i] > src_w || pic->h[i] > src_h) return -1;
+    size_t src_row_bytes = (size_t)src_w * bytes_per_sample;
+    size_t extra_row_bytes = src_row_bytes - row_bytes;
+    size_t extra_rows_bytes = (size_t)(src_h - pic->h[i]) * src_row_bytes;
+    if (!extra_row_bytes && pic->stride[i] == (ptrdiff_t)row_bytes) {
       size_t total = row_bytes * pic->h[i];
       size_t bytes_read = fread(pic->data[i], 1, total, fin);
       if (bytes_read == 0 && i == 0) return 0;
@@ -159,12 +168,19 @@ static int yuv_fetch_into_vmaf_picture(yuv_input *yuv, FILE *fin, VmafPicture *p
       for (unsigned j = 0; j < pic->h[i]; j++) {
         size_t bytes_read = fread(dst, 1, row_bytes, fin);
         if (bytes_read == 0 && i == 0 && j == 0) return 0;
-        if (bytes_read != row_bytes) {
+        if (bytes_read != row_bytes ||
+            (extra_row_bytes &&
+             fread(yuv->dst_buf, 1, extra_row_bytes, fin) != extra_row_bytes)) {
           fprintf(stderr, "Error reading YUV frame data.\n");
           return -1;
         }
         dst += pic->stride[i];
       }
+    }
+    if (extra_rows_bytes &&
+        fread(yuv->dst_buf, 1, extra_rows_bytes, fin) != extra_rows_bytes) {
+      fprintf(stderr, "Error reading YUV frame data.\n");
+      return -1;
     }
   }
 
