@@ -1207,11 +1207,13 @@ int vmaf_feature_score_pooled(VmafContext *vmaf, const char *feature_name,
         if (err) return err;
         sum += s;
         i_sum += 1. / (s + 1.);
-        if ((i == index_low) || (s < min))
+        if ((pic_cnt == 1) || (s < min))
             min = s;
-        if ((i == index_low) || (s > max))
+        if ((pic_cnt == 1) || (s > max))
             max = s;
     }
+
+    if (!pic_cnt) return -EINVAL;
 
     switch (pool_method) {
     case VMAF_POOL_METHOD_MEAN:
