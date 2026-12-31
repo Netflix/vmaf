@@ -143,6 +143,7 @@ typedef struct CambiState {
     FILE *heatmaps_files[NUM_SCALES];
     uint16_t *heatmap_row;
     VmafCalcCValues calculate_c_values;
+    float *reciprocal_lut;
     CambiBuffers buffers;
     CambiCValueParams prm[2];
     CambiMaskArgs mask_args[2];
@@ -572,10 +573,17 @@ static int init_scales(CambiState *s, int alloc_w, int alloc_h) {
     adjust_window_size(&s->src_window_size, s->src_width, s->src_height,
                        s->high_res_speedup);
     int max_window = MAX(s->window_size, s->src_window_size);
-    if (max_window * max_window >= CAMBI_RECIPROCAL_LUT_SIZE) {
-        vmaf_log(VMAF_LOG_LEVEL_ERROR,
-                 "cambi: window_size %d too large for reciprocal LUT\n", max_window);
-        return -EINVAL;
+    const size_t max_window_area = (size_t)max_window * max_window;
+    if (max_window_area >= CAMBI_RECIPROCAL_LUT_SIZE) {
+        // Reuse the static entries so smaller windows remain bit-identical,
+        // then extend the table up to the window's area.
+        const size_t lut_size = max_window_area + 1;
+        s->reciprocal_lut = aligned_malloc(ALIGN_CEIL(lut_size * sizeof(float)), 32);
+        if (!s->reciprocal_lut) return -ENOMEM;
+        memcpy(s->reciprocal_lut, reciprocal_lut,
+               CAMBI_RECIPROCAL_LUT_SIZE * sizeof(float));
+        for (size_t i = CAMBI_RECIPROCAL_LUT_SIZE; i < lut_size; i++)
+            s->reciprocal_lut[i] = 1.0f / (float)i;
     }
 
     for (unsigned i = 0; i < PICS_BUFFER_SIZE; i++) {
@@ -628,6 +636,8 @@ static int close_cambi(VmafFeatureExtractor *fex) {
     aligned_free(s->buffers.diffs_to_consider);
     aligned_free(s->buffers.diff_weights);
     aligned_free(s->buffers.all_diffs);
+    aligned_free(s->reciprocal_lut);
+    s->reciprocal_lut = NULL;
 
     aligned_free(s->heatmap_row);
     if (s->heatmaps_path) {
@@ -654,6 +664,7 @@ static void init_c_value_params(const CambiState *s, CambiCValueParams *prm, uin
         .all_diffs = s->buffers.all_diffs,
         .histograms = s->buffers.c_values_histograms,
         .filter_mode_buffer = s->buffers.filter_mode_buffer,
+        .reciprocal_lut = s->reciprocal_lut ? s->reciprocal_lut : reciprocal_lut,
     };
 }
 
