@@ -329,6 +329,7 @@ static void calculate_c_values_row_avx2(const CambiWindow *w, const CambiCValueP
     const __m256i all_ones = _mm256_set1_epi32(-1);
     const __m256i band_offset_v = _mm256_set1_epi32((int)prm->num_diffs + (int)prm->v_band_base);
     const __m256i band_max_v = _mm256_set1_epi32((int)prm->v_band_size - 1);
+    const __m256i window_area_v = _mm256_set1_epi32((int)prm->window_size * (int)prm->window_size);
     const __m256i zero = _mm256_setzero_si256();
 
     const uint16_t *image_row = &w->image[((unsigned)row & w->image_row_mask) * w->stride];
@@ -404,6 +405,7 @@ static void calculate_c_values_row_avx2(const CambiWindow *w, const CambiCValueP
 
             __m256i p_max = _mm256_max_epu32(p1, p2);
             __m256i denom = _mm256_add_epi32(p_max, p0);
+            denom = _mm256_min_epi32(denom, window_area_v);
 
             // num = (float)(weight * p_0 * p_max), all uint16-bounded so int32 mul fits
             __m256i num_int = _mm256_mullo_epi32(_mm256_set1_epi32(weight),
@@ -411,7 +413,7 @@ static void calculate_c_values_row_avx2(const CambiWindow *w, const CambiCValueP
             __m256 num_f = _mm256_cvtepi32_ps(num_int);
 
             // rcp = reciprocal_lut[denom]; LUT is small, hot in L1
-            __m256 rcp = _mm256_i32gather_ps(reciprocal_lut, denom, 4);
+            __m256 rcp = _mm256_i32gather_ps(prm->reciprocal_lut, denom, 4);
 
             __m256 val = _mm256_mul_ps(num_f, rcp);
             // mask off lanes where predicate is false

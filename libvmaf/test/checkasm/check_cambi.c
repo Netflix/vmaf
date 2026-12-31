@@ -233,6 +233,7 @@ static void check_calculate_c_values(void)
             .window_size = window_size, .num_diffs = num_diffs, .vlt_luma = vlt_variants[variant],
             .v_band_base = base_variants[variant], .v_band_size = size_variants[variant],
             .tvi_for_diff = tvi_variants[variant], .diff_weights = diff_weights, .all_diffs = all_diffs,
+            .reciprocal_lut = reciprocal_lut,
         };
         Run *runs[2] = { &c, &a };
         CambiCValueParams prm[2];

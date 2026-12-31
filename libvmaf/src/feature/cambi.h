@@ -79,6 +79,7 @@ typedef struct CambiCValueParams {
     const int *all_diffs;
     uint16_t *histograms;
     uint16_t *filter_mode_buffer;
+    const float *reciprocal_lut;
 } CambiCValueParams;
 
 void calculate_c_values(VmafPicture *pic, const VmafPicture *mask_pic,
@@ -926,7 +927,7 @@ static FORCE_INLINE float calculate_c_value_pixel(const CambiWindow *w, const Ca
             const uint16_t p_1 = w->histograms[idx1 * w->width + col];
             const uint16_t p_2 = (idx2 >= 0) ? w->histograms[idx2 * w->width + col] : 0;
             const uint16_t p_max = (p_1 > p_2) ? p_1 : p_2;
-            const float val = (float)(prm->diff_weights[d] * p_0 * p_max) * reciprocal_lut[p_max + p_0];
+            const float val = (float)(prm->diff_weights[d] * p_0 * p_max) * prm->reciprocal_lut[p_max + p_0];
             if (val > c_v) c_v = val;
         }
     }

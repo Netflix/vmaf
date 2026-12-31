@@ -173,6 +173,7 @@ static void run_c_values(VmafPicture *image, const VmafPicture *mask, uint16_t w
         .v_band_base = v_band_base,
         .v_band_size = (uint16_t) (tvi_for_diff[num_diffs - 1] + 1 - v_band_base),
         .tvi_for_diff = tvi_for_diff, .diff_weights = diff_weights, .all_diffs = all_diffs,
+        .reciprocal_lut = reciprocal_lut,
     };
     prm.histograms = malloc((size_t) w * (prm.v_band_size + 1) * sizeof(uint16_t));
     prm.filter_mode_buffer = malloc(3 * (size_t) w * sizeof(uint16_t));
@@ -678,6 +679,8 @@ static void free_scales(CambiState *s)
         vmaf_picture_unref(&s->image_ring);
     aligned_free(s->clist.idx);
     aligned_free(s->clist.val);
+    aligned_free(s->reciprocal_lut);
+    s->reciprocal_lut = NULL;
 }
 
 static char *test_init_scales()
@@ -728,13 +731,88 @@ static char *test_init_scales()
     s.enc_width = 3840; s.enc_height = 2160;
     s.src_width = 3840; s.src_height = 2160;
     mu_assert("init_scales largest window", init_scales(&s, 3840, 2160) == 0);
+    mu_assert("init_scales largest window static lut", s.reciprocal_lut == NULL);
     free_scales(&s);
 
     memset(&s, 0, sizeof(s));
     s.window_size = 67;
     s.enc_width = 3840; s.enc_height = 2160;
     s.src_width = 3840; s.src_height = 2160;
-    mu_assert("init_scales window too large", init_scales(&s, 3840, 2160) == -EINVAL);
+    mu_assert("init_scales window 67", init_scales(&s, 3840, 2160) == 0);
+    mu_assert("init_scales window 67 adjusted", s.window_size == 67);
+    mu_assert("init_scales window 67 dynamic lut", s.reciprocal_lut != NULL);
+    free_scales(&s);
+
+    return NULL;
+}
+
+static char *test_reciprocal_lut()
+{
+    CambiState s;
+    CambiCValueParams prm;
+
+    memset(&s, 0, sizeof(s));
+    s.window_size = 65;
+    s.enc_width = 3840; s.enc_height = 2160;
+    s.src_width = 3840; s.src_height = 2160;
+    mu_assert("reciprocal_lut static init_scales", init_scales(&s, 3840, 2160) == 0);
+    mu_assert("reciprocal_lut static window_size", s.window_size == 65);
+    mu_assert("reciprocal_lut static not allocated", s.reciprocal_lut == NULL);
+    init_c_value_params(&s, &prm, s.window_size);
+    mu_assert("reciprocal_lut static params", prm.reciprocal_lut == reciprocal_lut);
+    free_scales(&s);
+
+    memset(&s, 0, sizeof(s));
+    s.window_size = 65;
+    s.enc_width = 4096; s.enc_height = 2160;
+    s.src_width = 4096; s.src_height = 2160;
+    mu_assert("reciprocal_lut 4096 init_scales", init_scales(&s, 4096, 2160) == 0);
+    mu_assert("reciprocal_lut 4096 window_size", s.window_size == 67);
+    mu_assert("reciprocal_lut 4096 allocated", s.reciprocal_lut != NULL);
+    mu_assert("reciprocal_lut 4096 zero entry", s.reciprocal_lut[0] == 0.0f);
+    mu_assert("reciprocal_lut 4096 one entry", s.reciprocal_lut[1] == 1.0f);
+    mu_assert("reciprocal_lut 4096 half entry", s.reciprocal_lut[2] == 0.5f);
+    for (unsigned i = 0; i < CAMBI_RECIPROCAL_LUT_SIZE; i++)
+        mu_assert("reciprocal_lut 4096 matches static", s.reciprocal_lut[i] == reciprocal_lut[i]);
+    const unsigned area = (unsigned)s.window_size * s.window_size;
+    mu_assert("reciprocal_lut 4096 last entry",
+              s.reciprocal_lut[area] == 1.0f / (float)area);
+    init_c_value_params(&s, &prm, s.window_size);
+    mu_assert("reciprocal_lut 4096 params", prm.reciprocal_lut == s.reciprocal_lut);
+
+    uint16_t image_row[1] = { 2 };
+    uint16_t mask_row[1] = { 1 };
+    uint16_t histograms[10] = { 0 };
+    histograms[2] = 2300;
+    histograms[3] = 2100;
+    histograms[1] = 89;
+    histograms[9] = area;
+    const CambiWindow w = {
+        .histograms = histograms,
+        .image = image_row,
+        .mask = mask_row,
+        .stride = 1,
+        .image_row_mask = 0,
+        .mask_row_mask = 0,
+        .width = 1,
+        .pad_size = s.window_size >> 1,
+        .v_band_base = 0,
+        .v_band_size = 9,
+    };
+    const uint16_t tvi_for_diff[4] = { 10, 10, 10, 10 };
+    const int diff_weights[4] = { 1, 0, 0, 0 };
+    const int all_diffs[9] = { -4, -3, -2, -1, 0, 1, 2, 3, 4 };
+    prm.num_diffs = 4;
+    prm.vlt_luma = 0;
+    prm.v_band_base = 0;
+    prm.v_band_size = 9;
+    prm.tvi_for_diff = tvi_for_diff;
+    prm.diff_weights = diff_weights;
+    prm.all_diffs = all_diffs;
+    const float expected = (float)(1 * 2300 * 2100) / (float)(2300 + 2100);
+    const float got = calculate_c_value_pixel(&w, &prm, image_row, mask_row, 0);
+    mu_assert("reciprocal_lut large denom", fabsf(got - expected) < 1e-3f);
+    free_scales(&s);
 
     return NULL;
 }
@@ -1047,6 +1125,7 @@ char *run_tests()
     mu_run_test(test_valid_input);
     mu_run_test(test_init_picture_params);
     mu_run_test(test_init_scales);
+    mu_run_test(test_reciprocal_lut);
     mu_run_test(test_update_range);
 
     mu_run_test(test_spatial_pooling);
