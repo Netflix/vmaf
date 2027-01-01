@@ -616,6 +616,7 @@ static int close_cambi(VmafFeatureExtractor *fex) {
     if (!s->high_res_speedup)
         err |= vmaf_picture_unref(&s->image_ring);
     aligned_free(s->source_buffer);
+    s->source_buffer = NULL;
     if (s->use_resampled)
         err |= vmaf_picture_unref(&s->resampled);
 
@@ -628,11 +629,17 @@ static int close_cambi(VmafFeatureExtractor *fex) {
     aligned_free(s->buffers.diffs_to_consider);
     aligned_free(s->buffers.diff_weights);
     aligned_free(s->buffers.all_diffs);
+    s->buffers = (CambiBuffers) { 0 };
+    s->clist = (CambiCList) { 0 };
 
     aligned_free(s->heatmap_row);
+    s->heatmap_row = NULL;
     if (s->heatmaps_path) {
         for (int scale = 0; scale < NUM_SCALES; scale++) {
-            if (s->heatmaps_files[scale]) fclose(s->heatmaps_files[scale]);
+            if (s->heatmaps_files[scale]) {
+                fclose(s->heatmaps_files[scale]);
+                s->heatmaps_files[scale] = NULL;
+            }
         }
     }
 
@@ -709,8 +716,9 @@ static int init(VmafFeatureExtractor *fex, enum VmafPixelFormat pix_fmt,
     if (err) goto fail;
 
     const int num_diffs = 1 << s->max_log_contrast;
-    init_contrast_arrays(num_diffs, &s->buffers.diffs_to_consider,
-                         &s->buffers.diff_weights, &s->buffers.all_diffs);
+    err = init_contrast_arrays(num_diffs, &s->buffers.diffs_to_consider,
+                               &s->buffers.diff_weights, &s->buffers.all_diffs);
+    if (err) goto fail;
 
     VmafLumaRange luma_range;
     err = vmaf_luminance_init_luma_range(&luma_range, 10, VMAF_PIXEL_RANGE_LIMITED);

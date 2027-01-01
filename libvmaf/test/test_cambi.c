@@ -1028,6 +1028,61 @@ static char *test_get_vlt_luma()
     return NULL;
 }
 
+static char *test_init_failure_cleanup()
+{
+    VmafFeatureExtractor *fex = vmaf_get_feature_extractor_by_name("cambi");
+    mu_assert("test_init_failure_cleanup: get fex", fex != NULL);
+
+    VmafDictionary *opts = NULL;
+    int err = vmaf_dictionary_set(&opts, "eotf", "invalid_eotf", 0);
+    mu_assert("test_init_failure_cleanup: set eotf opt", !err);
+
+    VmafFeatureExtractorContext *fex_ctx = NULL;
+    err = vmaf_feature_extractor_context_create(&fex_ctx, fex, opts);
+    mu_assert("test_init_failure_cleanup: create ctx", !err);
+
+    err = vmaf_feature_extractor_context_init(fex_ctx, VMAF_PIX_FMT_YUV420P, 8, 256, 256);
+    mu_assert("test_init_failure_cleanup: first init should fail on invalid eotf", err != 0);
+
+    CambiState *s = fex_ctx->fex->priv;
+    mu_assert("test_init_failure_cleanup: source_buffer NULL", s->source_buffer == NULL);
+    mu_assert("test_init_failure_cleanup: tvi_for_diff NULL", s->buffers.tvi_for_diff == NULL);
+    mu_assert("test_init_failure_cleanup: clist.idx NULL", s->clist.idx == NULL);
+    mu_assert("test_init_failure_cleanup: clist.val NULL", s->clist.val == NULL);
+    mu_assert("test_init_failure_cleanup: c_values_histograms NULL", s->buffers.c_values_histograms == NULL);
+    mu_assert("test_init_failure_cleanup: mask_dp NULL", s->buffers.mask_dp == NULL);
+    mu_assert("test_init_failure_cleanup: filter_mode_buffer NULL", s->buffers.filter_mode_buffer == NULL);
+    mu_assert("test_init_failure_cleanup: diffs_to_consider NULL", s->buffers.diffs_to_consider == NULL);
+    mu_assert("test_init_failure_cleanup: diff_weights NULL", s->buffers.diff_weights == NULL);
+    mu_assert("test_init_failure_cleanup: all_diffs NULL", s->buffers.all_diffs == NULL);
+    mu_assert("test_init_failure_cleanup: heatmap_row NULL", s->heatmap_row == NULL);
+    mu_assert("test_init_failure_cleanup: feature_name_dict NULL", s->feature_name_dict == NULL);
+    for (int scale = 0; scale < NUM_SCALES; scale++)
+        mu_assert("test_init_failure_cleanup: heatmaps_files NULL", s->heatmaps_files[scale] == NULL);
+
+    /* A second failed init on the same context must not double-free. */
+    err = vmaf_feature_extractor_context_init(fex_ctx, VMAF_PIX_FMT_YUV420P, 8, 64, 64);
+    mu_assert("test_init_failure_cleanup: second init should fail on small size", err != 0);
+
+    /* Verify close_cambi also clears open heatmap FILE handles. */
+    CambiState hm_state = { 0 };
+    VmafFeatureExtractor hm_fex = { .priv = &hm_state };
+    hm_state.heatmaps_path = "dummy";
+#ifdef _WIN32
+    hm_state.heatmaps_files[0] = fopen("NUL", "w");
+#else
+    hm_state.heatmaps_files[0] = fopen("/dev/null", "w");
+#endif
+    mu_assert("test_init_failure_cleanup: open null device", hm_state.heatmaps_files[0] != NULL);
+    close_cambi(&hm_fex);
+    mu_assert("test_init_failure_cleanup: heatmaps_files[0] cleared", hm_state.heatmaps_files[0] == NULL);
+    close_cambi(&hm_fex);
+
+    err = vmaf_feature_extractor_context_destroy(fex_ctx);
+    mu_assert("test_init_failure_cleanup: destroy ctx", !err);
+    return NULL;
+}
+
 char *run_tests()
 {
     /* Preprocessing functions */
@@ -1063,6 +1118,7 @@ char *run_tests()
     mu_run_test(test_init_contrast_arrays);
     mu_run_test(test_tvi_hard_threshold_condition);
     mu_run_test(test_get_vlt_luma);
+    mu_run_test(test_init_failure_cleanup);
 
     return NULL;
 }
