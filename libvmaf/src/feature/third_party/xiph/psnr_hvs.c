@@ -205,7 +205,8 @@ static double calc_psnrhvs(const unsigned char *_src, int _systride,
                            double _par, int depth, int _w, int _h, int _step,
                            float _csf[8][8])
 {
-    float ret;
+    /* Keep small errors from being lost as the plane-wide sum grows. */
+    double ret;
     od_coeff dct_s[8 * 8];
     od_coeff dct_d[8 * 8];
     float mask[8][8];

@@ -5,7 +5,7 @@ from vmaf.core.feature_extractor import VmafexecFeatureExtractorMixin, FeatureEx
 class PsnrhvsFeatureExtractor(VmafexecFeatureExtractorMixin, FeatureExtractor):
 
     TYPE = 'PSNRHVS_feature'
-    VERSION = "1.0"
+    VERSION = "1.1"  # accumulate squared errors in double precision
 
     ATOM_FEATURES = ['psnr_hvs', 'psnr_hvs_y', 'psnr_hvs_cb', 'psnr_hvs_cr']
 
